@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from internet import INTERNET_SYMPTOM, diagnosis, money, number, total
-from scenarios import SERVICE_REQUEST, charges_answer, operator_offer, payments_answer, services_answer
+from scenarios import SERVICE_REQUEST, charges_answer, find_services, operator_offer, payments_answer, services_answer
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -54,9 +54,17 @@ class KbSelection(BaseModel):
 
 
 PHONE_NUMBER = re.compile(r"\d(?:[\s().+\-‐‑–—]*\d){9,}")
+FULL_DATE = re.compile(r"(?<![\d./])\d{1,2}[./]\d{1,2}[./]\d{4}(?!\d)")
+
+
+def has_phone(text: str) -> bool:
+    # Полную дату вырезаем: «15.05.2026 500» — это дата и сумма, а не телефон.
+    return bool(PHONE_NUMBER.search(FULL_DATE.sub(" ", text)))
+
+
 SUBSCRIBER_REFERENCE = re.compile(
     r"\b(?:абонент\w*|номер\w*|телефон\w*|msisdn)\s*[:№#«“\"'\-]?\s*"
-    r"(?:[xх*•_\d][\s().+\-xх*•_\d]{1,}[xх*•_\d]|\+\d{2,})"
+    r"(?:[xх*•_\d][\s().+\-xх*•_\d]{5,}[xх*•_\d]|\+\d{2,})"
     r"|\b(?:друг(?:ой|ого|ому|им|ом)|чуж(?:ой|ого|ому|им|ом)|сторонн(?:ий|его|ему|им|ем))"
     r"\s+(?:абонент\w*|номер\w*|телефон\w*)\b"
     r"|\bдля\s+(?:мамы|папы|друга|подруги|брата|сестры|супруга|супруги)\b"
@@ -69,18 +77,28 @@ FAST_PROFILE_ROUTES = {
     "balance": (
         r"(?:проверить |(?:проверь|покажи|скажи)(?: мне)? )?(?:мой )?баланс"
         r"|какой (?:у меня |мой )?баланс"
-        r"|сколько(?: у меня)? (?:осталось )?(?:денег|средств|рублей)(?: осталось)?"
-        r" на (?:мо[её]м )?(?:сч[её]те|балансе)"
+        r"|(?!сколько рублей$)сколько(?: у меня| мне)? (?:осталось )?(?:денег|средств|рублей)(?: у меня)?(?: осталось)?"
+        r"(?: на (?:мо[её]м )?(?:сч[её]те|счету|балансе))?"
+        r"|сколько (?:у меня )?на (?:мо[её]м )?(?:сч[её]те|счету|балансе)"
+        r"|(?:какой )?(?:у меня )?остаток (?:денег |средств )?на (?:мо[её]м )?(?:сч[её]те|счету|балансе)"
+        r"|что (?:у меня )?на (?:мо[её]м )?(?:сч[её]те|счету|балансе)"
     ),
     "tariff": r"(?:мой тариф|тариф|какой (?:у меня |мой )?тариф|(?:покажи|узнать) (?:мой )?тариф)",
     "charge": (
         r"дата (?:следующего )?списания(?: абонплаты)?"
         r"|когда (?:следующее списание(?: абонплаты)?|(?:спишется|спишут) (?:абонплат[ау]|плату за тариф))"
     ),
-    "packs": (
-        r"остатки(?: пакетов)?|сколько(?: у меня)? осталось"
-        r" (?P<unit>гб|гигабайтов|гигабайт|интернета|минут|смс|sms)"
-    ),
+        "packs": (
+    r"(?:"
+    r"остатки(?: пакетов)?"
+    r"|сколько(?: у меня)? осталось "
+    r"(?P<unit>гб|гигабайтов|гигабайт|интернета|минут|смс|sms)"
+    r"|сколько(?: у меня)? "
+    r"(?:гб|гигабайтов|гигабайт|интернета|минут|смс|sms)"
+    r"(?: осталось)?"
+    r"|(?:гб|гигабайтов|гигабайт|интернета|минут|смс|sms) осталось"
+    r")"
+),
 }
 PACK_UNITS = {
     "гб": "ГБ", "гигабайтов": "ГБ", "гигабайт": "ГБ", "интернета": "ГБ",
@@ -92,6 +110,7 @@ PROFILE_CARDS = {
     "charge": ("Проверяю дату списания…", "Следующее списание"),
     "packs": ("Проверяю остатки пакетов…", "Остатки пакетов"),
 }
+GREETING_PREFIX = re.compile(r"^(?:здравствуйте|добрый день|доброе утро|добрый вечер|привет)[!,.:\s]+", re.I)
 CLARIFY_TEXT = "С чем помочь?"
 OUTSIDE_TEXT = "Я помогаю с услугами Мотива. Можно спросить о балансе, связи или настройках."
 CLARIFY_BUTTONS = [
@@ -105,14 +124,14 @@ SUPPORT_TOPIC = re.compile(
     r"мобильн\w*\s+(?:данн\w*|сеть)|точк\w*\s+доступа)\b"
 )
 SCENARIO_ROUTES = {
-    "payment_missing": r"(?:плат[её]ж\w*|деньги|пополнен\w*|оплат\w*).{0,55}не (?:приш[её]л\w*|поступил\w*|зачисл\w*|отобразил\w*)"
-                       r"|не (?:приш[её]л\w*|поступил\w*|зачисл\w*).{0,40}(?:плат[её]ж\w*|деньги|пополнен\w*)",
+    "payment_missing": r"(?:плат[её]ж\w*|деньги|пополнен\w*|оплат\w*).{0,55}не (?:приш(?:[её]л|л)\w*|поступил\w*|зачисл\w*|отобразил\w*)"
+                       r"|не (?:приш(?:[её]л|л)\w*|поступил\w*|зачисл\w*).{0,40}(?:плат[её]ж\w*|деньги|пополнен\w*)",
     "charges": r"(?:почему|за что|когда|сколько).{0,45}\bсписал\w*|\bсписал\w* (?:деньги|\d)"
                r"|\b(?:детализаци\w*|последние списания|оспорить списание|расходы по номеру|что за списание)\b",
-    "payments": r"^(?:покажи(?:те)? )?(?:последние|мои|история) (?:платеж[иеё]\w*|пополнени\w*)",
+    "payments": r"^(?:покажи(?:те)? )?(?:(?:последни[ейх]|мои|история) (?:плат[её]ж\w*|пополнени\w*)|плат[её]жи$)",
     "voice": r"\b(?:нет связи|не могу дозвониться|не проходят звонки|не могу звонить|пропала связь"
              r"|звонки не работают|не работают звонки|не получается позвонить)\b",
-    "services": r"^(?:(?:покажи(?:те)? )?(?:мои|активные|подключ[её]нные) услуги|какие услуги (?:у меня|подключены))$",
+    "services": r"^(?:(?:покажи(?:те)? )?(?:мои|активные|подключ[её]нные) услуги|какие (?:услуги (?:у меня|подключены)|у меня (?:подключены )?услуги|подключены услуги))$",
     "operator": r"\b(?:(?:раз|за)?блокир\w* (?:мой )?(?:номер|сим\w*)|(?:блокировк\w*|разблокировк\w*) (?:номера|сим\w*)"
                 r"|(?:сменить|смени\w*|поменя\w*|измен\w*|перейти на) (?:мой |другой |новый )?тариф"
                 r"|перенос\w* номера|перенести номер)\b",
@@ -221,11 +240,12 @@ async def roaming_answer(request: str, token: str, question: str) -> dict:
     tariff_button = {"kind": "link", "label": "Тарифы по странам", "url": "https://rg.motivtelecom.ru/"}
     how_to = "Для мобильного интернета за границей проверьте, действует ли роуминг на номере, и включите «Роуминг данных»."
     match = DESTINATION.search(request)
-    if not match or match[1] in {"роуминге", "поездке", "дороге", "мире", "стране", "другой стране"}:
+    # «в роуминге в турции» → берём то, что после последнего предлога
+    place = re.split(r"\s+(?:в|во|из|по)\s+", match[1])[-1] if match else ""
+    if not place or place in {"роуминге", "поездке", "дороге", "мире", "стране", "другой стране"}:
         return {"type": "message", "text": "В какую страну едете? Условия роуминга зависят от страны. " + how_to,
                 "buttons": [tariff_button]}
-    place = match[1]
-    stems = [re.sub(r"(?:ией|ии|ия|ами|е|у|а|ы)$", "", word) if len(word) > 4 else word for word in place.split()]
+    stems = [re.sub(r"(?:ией|ии|ия|ию|ами|ой|е|у|а|ы|ю)$", "", word) if len(word) > 4 else word for word in place.split()]
     evidence = await read_stand("/kb/search", token, params={"q": f"международный роуминг {place}", "limit": 5})
     candidates = []
     for article in evidence.get("results", []):
@@ -275,6 +295,16 @@ def profile_rows(profile: dict, route: str, match: re.Match) -> list[dict]:
     return rows
 
 
+async def profile_card(route: str, match, get_profile):
+    status, title = PROFILE_CARDS[route]
+    yield {"type": "status", "label": status}
+    rows = profile_rows(await get_profile(), route, match)
+    if rows:
+        yield {"type": "card", "title": title, "rows": rows}
+    else:
+        yield {"type": "message", "text": "В профиле сейчас нет данных по этому запросу."}
+
+
 def normalize_question(message):
     return "".join(char for char in unicodedata.normalize("NFKC", message).casefold()
                    if unicodedata.category(char) != "Cf")
@@ -314,12 +344,15 @@ def question_parts(message):
 async def handle(msg: ChatIn, token: str):
     message = msg.message.strip()
     normalized = normalize_question(message)
-    if PHONE_NUMBER.search(normalized):
+    if has_phone(normalized):
         yield {"type": "message", "text": "Я работаю с номером, под которым вы вошли. Повторите вопрос без номера телефона."}
         return
     if SUBSCRIBER_REFERENCE.search(normalized):
         yield {"type": "message", "text": "Я могу помочь только с номером, под которым вы вошли."}
         return
+
+    # «Привет, проверь баланс» — приветствие не отдельный вопрос
+    message = GREETING_PREFIX.sub("", message, count=1).strip() or message
 
     profile = None
 
@@ -368,7 +401,7 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
                    "помогите", "помогите пожалуйста", "помогите, пожалуйста", "нужна помощь"}:
         yield {"type": "message", "text": CLARIFY_TEXT, "buttons": CLARIFY_BUTTONS}
         return
-    request = re.sub(r"^(?:здравствуйте|добрый день|привет)[!,.: ]+", "", request)
+    request = GREETING_PREFIX.sub("", request)
     request = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", request)
     if request in {"оператор", "специалист", "позовите оператора", "соедините с оператором"}:
         yield operator_offer(message)
@@ -385,14 +418,8 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         match = re.fullmatch(pattern, request)
         if match is None:
             continue
-        status, title = PROFILE_CARDS[route]
-        yield {"type": "status", "label": status}
-        profile = await get_profile()
-        rows = profile_rows(profile, route, match)
-        if rows:
-            yield {"type": "card", "title": title, "rows": rows}
-        else:
-            yield {"type": "message", "text": "В профиле сейчас нет данных по этому запросу."}
+        async for event in profile_card(route, match, get_profile):
+            yield event
         return
     for scenario, pattern in SCENARIO_ROUTES.items():
         if not re.search(pattern, request):
@@ -406,23 +433,29 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         return
     service = SERVICE_REQUEST.fullmatch(request)
     if service and not HOTSPOT_TOPIC.search(request) and not APN_TOPIC.search(request):
-        yield {"type": "status", "label": "Проверяю доступные услуги…"}
-        async for event in account_answer("service_change", request, message, get_profile, service):
-            yield event
-        return
+        catalog = (await get_profile()).get("available_services") or []
+        known = not service["name"] or bool(find_services(catalog, service["name"]))
+        # «как включить интернет в роуминге», «включить esim» — вопросы к базе знаний, а не к каталогу услуг
+        how_to = request.startswith("как ") or ROAMING_TOPIC.search(request) or SUPPORT_TOPIC.search(service["name"] or "")
+        if known or not how_to:
+            yield {"type": "status", "label": "Проверяю доступные услуги…"}
+            async for event in account_answer("service_change", request, message, get_profile, service):
+                yield event
+            return
 
     query = message[:500]
     previous_questions = [
         item["content"][:500]
         for item in history[-4:]
         if item.get("role") == "user" and isinstance(item.get("content"), str)
-        and not PHONE_NUMBER.search(item["content"]) and not SUBSCRIBER_REFERENCE.search(item["content"].casefold())
+        and not has_phone(normalize_question(item["content"]))
+        and not SUBSCRIBER_REFERENCE.search(normalize_question(item["content"]))
     ]
     if APN_TOPIC.search(request):
         yield {"type": "status", "label": "Проверяю настройки APN по базе знаний…"}
         try:
             answer = await kb_answer("APN", token, message)
-        except httpx.RequestError:
+        except httpx.HTTPError:
             answer = {}
         if "inet.ycc.ru" in answer.get("text", "").casefold():
             yield answer
@@ -478,6 +511,8 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         yield {"type": "message", "text": "Не успел разобрать вопрос. Попробуйте сформулировать его короче.",
                "buttons": [{"kind": "reply", "label": "Проверить баланс", "text": "Проверить баланс"}]}
         return
+    except (httpx.HTTPError, RuntimeError, KeyError, IndexError):
+        reply = ""  # модель недоступна: дальше это «clarify», а SUPPORT_TOPIC может перевести в «help»
     try:
         intent = Route.model_validate_json(reply).intent
     except ValidationError:
@@ -487,8 +522,8 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         intent = "help"
 
     if intent == "balance":
-        yield {"type": "message", "text": "Показать баланс вашего номера?", "buttons": [
-            {"kind": "reply", "label": "Проверить баланс", "text": "Проверить баланс"}]}
+        async for event in profile_card("balance", None, get_profile):
+            yield event
         return
     if intent == "internet":
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
@@ -516,23 +551,38 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
     yield {"type": "message", "text": text}
 
 
-async def llm(messages: list[dict], *, schema: type[BaseModel] = Route, max_tokens: int = 32) -> str:
-    """Вызов вашей модели (OpenAI-совместимый /chat/completions). Замените, если у модели другой API."""
+async def llm(messages: list[dict], *, schema: type[BaseModel] = Route, max_tokens: int = 128) -> str:
+    """Вызов вашей модели (OpenAI-совместимый /chat/completions)."""
     if not LLM_BASE_URL or not LLM_MODEL:
         raise RuntimeError("Модель не настроена: задайте LLM_BASE_URL, LLM_API_KEY и LLM_MODEL в .env")
     headers = {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
-    payload = {"model": LLM_MODEL, "messages": messages, "temperature": 0, "max_tokens": max_tokens,
-               "response_format": {"type": "json_object"}}
-    if urlsplit(LLM_BASE_URL).hostname == "ollama":
+    payload = {
+        "model": LLM_MODEL,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+    }
+
+    if urlsplit(LLM_BASE_URL).hostname in {"ollama", "host.docker.internal", "localhost", "127.0.0.1"}:
+        payload["keep_alive"] = -1  # Не выгружать модель из памяти (параметр Ollama; чужие API его отвергают)
         payload["reasoning_effort"] = "none"
-        payload["response_format"] = {"type": "json_schema", "json_schema": {
-            "name": schema.__name__, "strict": True, "schema": schema.model_json_schema(),
-        }}
-    async with httpx.AsyncClient(base_url=LLM_BASE_URL, timeout=httpx.Timeout(25, connect=3)) as c:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__,
+                "strict": True,
+                "schema": schema.model_json_schema(),
+            },
+        }
+    async with httpx.AsyncClient(base_url=LLM_BASE_URL, timeout=httpx.Timeout(120, connect=5)) as c:
         response = await c.post("/chat/completions", headers=headers, json=payload)
         if response.is_error:
             raise RuntimeError(f"Модель ответила ошибкой {response.status_code}")
-        return response.json()["choices"][0]["message"]["content"] or ""
+        content = response.json()["choices"][0]["message"]["content"] or ""
+        # На случай если модель всё равно вернула тег <think>...</think> перед JSON
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        return content
 
 
 @app.post("/chat")
@@ -543,8 +593,13 @@ async def chat(body: ChatIn, authorization: str = Header(...)):
                 yield sse(ev)
         except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
             yield sse({"type": "error", "text": f"Стенд вернул ошибку {e.response.status_code}."})
-        except Exception as e:  # noqa: BLE001
-            yield sse({"type": "error", "text": "Не удалось обработать вопрос. Попробуйте ещё раз."})
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            yield sse({
+        "type": "error",
+        "text": "Не удалось обработать вопрос. Попробуйте ещё раз."
+            })
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 

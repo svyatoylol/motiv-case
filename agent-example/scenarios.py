@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from internet import money, number, service_button
 
 
-AMOUNT = re.compile(r"\b(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*)(?!\w)")
+AMOUNT = re.compile(r"\b(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*|р\.?)(?!\w)")
 EXPLICIT_DATE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?(?!\d)")
 SERVICE_REQUEST = re.compile(
     r"(?:(?:как|хочу) )?(?P<verb>подключи(?:те|ть)?|отключи(?:те|ть)?|включи(?:те|ть)?|выключи(?:те|ть)?)"
@@ -147,6 +147,17 @@ SERVICE_ALIASES = {
 }
 
 
+def find_services(services, name):
+    """Услуги каталога, подходящие под название из запроса (по имени или по псевдониму)."""
+    target = words(name or "")
+    if not target:
+        return []
+    return [
+        item for item in services
+        if target in {words(str(item.get("name", ""))), *SERVICE_ALIASES.get(words(str(item.get("name", ""))), ())}
+    ]
+
+
 def services_answer(profile, action, name, question):
     services = profile.get("available_services") or []
     if action is None:
@@ -158,11 +169,7 @@ def services_answer(profile, action, name, question):
             for item in active
             for price in [number(item.get("price_rub"))]
         ]}
-    target = words(name)
-    choices = [
-        item for item in services
-        if target and target in {words(str(item.get("name", ""))), *SERVICE_ALIASES.get(words(str(item.get("name", ""))), ())}
-    ]
+    choices = find_services(services, name)
     verb = "Подключить" if action == "activate" else "Отключить"
     if not choices:
         if name:

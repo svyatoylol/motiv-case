@@ -4,12 +4,23 @@ import re
 from decimal import Decimal, InvalidOperation
 
 
+_TOPIC = r"(?:интернет\w*|мобильн\w* (?:данн\w*|сет\w*))"
+_FAIL = (r"(?:не (?:работа\w*|груз\w*|ловит\w*|подключа\w*|открыва\w*)|пропал\w*|медленн\w*|тормоз\w*"
+         r"|отвал\w*|плохо работа\w*|перестал\w* работать)")
+# Симптом можно сказать в любом порядке: «интернет тормозит» и «тормозит интернет».
+# «нет» считаем только рядом с темой («нет интернета»), иначе «нет, хочу подключить интернет» тоже симптом.
 INTERNET_SYMPTOM = re.compile(
-    r"\b(?:интернет\w*|мобильн\w* (?:данн\w*|сеть))\b"
-    r"[^.!?\n]{0,40}\b(?:не (?:работает|грузит\w*|ловит|подключается)|пропал\w*|медленн\w*|тормозит|отвалил\w*)\b"
-    r"|\b(?:нет|пропал\w*|не работает|не грузит\w*|медленн\w*)\b"
-    r"[^.!?\n]{0,30}\b(?:интернет\w*|мобильн\w* (?:данн\w*|сет\w*))\b"
+    rf"\b{_TOPIC}\b[^.!?\n]{{0,40}}\b{_FAIL}\b"
+    rf"|\b{_FAIL}\b[^.!?\n]{{0,30}}\b{_TOPIC}\b"
+    r"|\bнет\s+(?:мобильн\w*\s+(?:интернет\w*|данн\w*|сет\w*)|интернет\w*)\b"
 )
+
+
+def as_list(value):
+    """Стенд может вернуть одну услугу объектом, а не списком из одного элемента."""
+    if isinstance(value, list):
+        return value
+    return [value] if isinstance(value, dict) else []
 
 
 def number(value):
@@ -45,7 +56,7 @@ def service_button(profile, service_id, action, label):
 def diagnosis(profile, question):
     billing = profile.get("billing") or {}
     services = billing.get("services") or {}
-    entries = (services.get("service") or []) + (services.get("ownTariffService") or []) + (billing.get("ownTariffService") or [])
+    entries = as_list(services.get("service")) + as_list(services.get("ownTariffService")) + as_list(billing.get("ownTariffService"))
     active = {str(item.get("id")) for item in entries if not item.get("is_blocked")}
     balance = total(item.get("sum") for item in billing.get("balance") or [])
     data_left = total(pack.get("volume") for pack in billing.get("resourcePack") or []
@@ -62,7 +73,7 @@ def diagnosis(profile, question):
         if data_left == 0 and not unpaid else None,
         "negative": f"На счёте отрицательный баланс {money(balance)}." if balance is not None and balance < 0 else None,
         "missing": "Услуга «Мобильный интернет» не подключена."
-        if isinstance(services.get("service"), list) and "1244" not in active else None,
+        if isinstance(services.get("service"), (list, dict)) and "1244" not in active else None,
         "limited": "Подключён «Доступный интернет». С ним доступны только Госуслуги и ВКонтакте."
         if "2027" in active else None,
     }
