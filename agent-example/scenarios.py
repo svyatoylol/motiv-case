@@ -35,17 +35,20 @@ def date_from_billing(value):
 
 def date_filter(question):
     today = datetime.now(timezone(timedelta(hours=5))).date()
+    match = EXPLICIT_DATE.search(question)
+    if match:
+        day, month, year = match.groups()
+        parsed = date_from_billing(f"{day}.{month}.{year or today.year}")
+        if parsed is None:
+            raise ValueError("invalid calendar date")
+        return parsed
     if re.search(r"\bпозавчера\b", question):
         return today - timedelta(days=2)
     if re.search(r"\bвчера\b", question):
         return today - timedelta(days=1)
     if re.search(r"\bсегодня\b", question):
         return today
-    match = EXPLICIT_DATE.search(question)
-    if not match:
-        return None
-    day, month, year = match.groups()
-    return date_from_billing(f"{day}.{month}.{year or today.year}")
+    return None
 
 
 def payment_filter(question):
@@ -71,7 +74,10 @@ def matching_entries(entries, field, requested_amount, requested_day):
 
 
 def charges_answer(profile, request, question):
-    amount, day = payment_filter(request)
+    try:
+        amount, day = payment_filter(request)
+    except ValueError:
+        return {"type": "message", "text": "Такой даты в календаре нет. Уточните дату в формате ДД.ММ.ГГГГ."}
     detail = profile.get("detalization") or {}
     rows = matching_entries(detail.get("operations") or [], "price", amount, day)
     if not rows:
@@ -103,7 +109,11 @@ def charges_answer(profile, request, question):
 
 
 def payments_answer(profile, request, question, *, missing=False):
-    amount, day = payment_filter(request)
+    try:
+        amount, day = payment_filter(request)
+    except ValueError:
+        yield {"type": "message", "text": "Такой даты в календаре нет. Уточните дату в формате ДД.ММ.ГГГГ."}
+        return
     rows = matching_entries((profile.get("billing") or {}).get("payment") or [], "sum", amount, day)
     if not rows:
         yield operator_offer(

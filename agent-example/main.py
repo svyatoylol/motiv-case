@@ -151,12 +151,14 @@ async def read_stand(path: str, token: str, **kw) -> dict:
 async def kb_answer(query: str, token: str, question: str) -> dict:
     result = await read_stand("/kb/search", token, params={"q": query[:500], "limit": 5})
     common = {"можно", "узнать", "почему", "подскажите", "пожалуйста", "помогите", "какой", "какие",
-              "мотив", "мотива", "мотиве"}
-    terms = [word[:5] for word in re.findall(r"\b[^\W\d_]{4,}\b", query.casefold()) if word not in common]
+              "мотив", "мотива", "мотиве", "как", "для", "или", "что", "это", "при", "мне", "меня", "нужно"}
+    terms = {word[:5] for word in re.findall(r"[^\W_]+", query.casefold().replace("ё", "е"))
+             if word not in common and (len(word) >= 3 or word.isdigit() or word in {"гб", "рф", "4g", "5g"})}
     for article in result.get("results", []):
         body = article.get("text") or ""
         title = article.get("title") or ""
-        if not body.strip() or not any(re.search(rf"\b{re.escape(term)}", f"{title} {body}", re.I) for term in terms):
+        article_words = re.findall(r"[^\W_]+", f"{title} {body}".casefold().replace("ё", "е"))
+        if not body.strip() or not terms or not terms.issubset({word[:5] for word in article_words}):
             continue
         return {"type": "message", "text": (title or "База знаний Мотива") + "\n\n" + body, "plain": True}
     return operator_offer(question, text="В базе знаний нет подтверждённого ответа на этот вопрос. Могу передать его оператору.",
@@ -232,12 +234,15 @@ async def handle(msg: ChatIn, token: str):
     if REFUND_REQUEST.search(request):
         yield operator_offer(message, refund=True)
         return
-    if request in {"здравствуйте", "добрый день", "доброе утро", "добрый вечер", "привет", "специалист",
+    if request in {"здравствуйте", "добрый день", "доброе утро", "добрый вечер", "привет",
                    "помогите", "помогите пожалуйста", "помогите, пожалуйста", "нужна помощь"}:
         yield {"type": "message", "text": CLARIFY_TEXT, "buttons": CLARIFY_BUTTONS}
         return
     request = re.sub(r"^(?:здравствуйте|добрый день|привет)[!,.: ]+", "", request)
     request = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", request)
+    if request in {"оператор", "специалист", "позовите оператора", "соедините с оператором"}:
+        yield operator_offer(message)
+        return
     if re.fullmatch(r"(?:как |хочу )?пополнить (?:баланс|сч[её]т)", request):
         yield {"type": "message", "text": "Откройте пополнение, укажите сумму и завершите оплату на платёжной странице.",
                "buttons": [{"kind": "topup", "label": "Пополнить баланс"}]}
@@ -324,6 +329,7 @@ async def handle(msg: ChatIn, token: str):
         "refund для просьбы вернуть деньги или платёж, operator для других задач Мотива, "
         "foreign для запроса данных чужого номера. /no_think"
     )
+    await read_stand("/profile", token)
     try:
         reply = await llm([
             {"role": "system", "content": prompt},
