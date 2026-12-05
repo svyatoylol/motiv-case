@@ -7,7 +7,9 @@
 Токен абонента пробрасывается на стенд как есть — агент видит только этого абонента.
 Модель — ваша: любая с OpenAI-совместимым интерфейсом (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL в .env).
 """
+from contextlib import asynccontextmanager
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -20,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from internet import INTERNET_SYMPTOM, diagnosis, money, number, total
+from router import route, router
 from scenarios import (
     AMOUNT, EXPLICIT_DATE, NAMED_DATE, SERVICE_REQUEST, charges_answer, find_services,
     operator_offer, payments_answer, services_answer,
@@ -32,7 +35,16 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
 
-app = FastAPI(title="Пример агента")
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    await router.initialize()
+    yield
+
+
+app = FastAPI(title="Пример агента", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -47,6 +59,7 @@ class Route(BaseModel):
     intent: Literal[
         "balance", "help", "outside", "clarify", "operator", "foreign", "refund", "internet",
         "charges", "payments", "payment_missing", "voice", "services",
+        "tariff", "charge", "charge_funds", "packs", "service_change", "apn", "hotspot", "roaming",
     ]
 
 
@@ -311,7 +324,7 @@ def profile_rows(profile: dict, route: str, match: re.Match) -> list[dict]:
         return [{"label": "Результат", "value": result}, {"label": "На счёте", "value": money(balance)},
                 {"label": "Абонплата", "value": money(fee)}]
 
-    requested_unit = PACK_UNITS.get(match.group("unit"))
+    requested_unit = PACK_UNITS.get(match.groupdict().get("unit", match.group(0))) if match else None
     rows = []
     for pack in billing.get("resourcePack") or []:
         unit = PACK_UNITS.get(str(pack.get("unit_name", "")).casefold())
@@ -340,7 +353,7 @@ def without_question_intro(request):
     return re.sub(rf"^(?:{QUESTION_INTRO.pattern}[,.:\s—-]+)+", "", request)
 
 
-def question_parts(message):
+async def question_parts(message, semantic_route=None):
     normalized = " ".join(normalize_question(message).split()).rstrip(".!? ")
     if re.fullmatch(r"нет ни (?:мобильного )?интернета,? ни (?:звонков|голосовой связи)", normalized):
         message = "Не работает интернет. Не проходят звонки"
@@ -355,17 +368,25 @@ def question_parts(message):
         ):
             part = "Не проходят звонки"
             candidate = part.casefold()
-        candidate_request = without_question_intro(candidate)
-        match = any(re.fullmatch(pattern, candidate_request) for pattern in FAST_PROFILE_ROUTES.values())
-        scenario = any(re.search(pattern, candidate) for pattern in SCENARIO_ROUTES.values())
         # Запятая после вводной фразы не отделяет самостоятельный вопрос.
         current_request = normalize_question(current).strip().rstrip(",.:—- ")
-        intro_only = not without_question_intro(current_request + " ").strip()
-        if current.strip() and not intro_only and candidate and (
-            candidate in SHORT_QUESTIONS or match or scenario or QUESTION_START.search(candidate)
-            or INTERNET_SYMPTOM.search(candidate) or APN_TOPIC.fullmatch(candidate)
-            or HOTSPOT_TOPIC.fullmatch(candidate) or candidate == "роуминг"
-        ):
+        intro_only = not without_question_intro(current_request + " ").strip() or current_request == "нет"
+        boundary = candidate in SHORT_QUESTIONS or QUESTION_START.search(candidate)
+        if current.strip() and not intro_only and candidate and not boundary:
+            intent, score = None, None
+            if semantic_route is not None and not REFUND_REQUEST.search(candidate):
+                intent, score = await semantic_route(candidate)
+            if score is not None:
+                boundary = intent not in {None, "clarify"}
+            else:
+                candidate_request = without_question_intro(candidate)
+                boundary = (
+                    any(re.fullmatch(pattern, candidate_request) for pattern in FAST_PROFILE_ROUTES.values())
+                    or any(re.search(pattern, candidate) for pattern in SCENARIO_ROUTES.values())
+                    or INTERNET_SYMPTOM.search(candidate) or APN_TOPIC.fullmatch(candidate)
+                    or HOTSPOT_TOPIC.fullmatch(candidate) or candidate == "роуминг"
+                )
+        if current.strip() and not intro_only and candidate and boundary:
             questions.append(current.strip())
             current = SHORT_QUESTIONS.get(candidate, part)
         else:
@@ -396,9 +417,23 @@ async def handle(msg: ChatIn, token: str):
             profile = await read_stand("/profile", token)
         return profile
 
-    questions = question_parts(message)
+    route_cache = {}
+    embedding_failed = False
+
+    async def route_once(question):
+        nonlocal embedding_failed
+        if embedding_failed:
+            return None, None
+        key = " ".join(normalize_question(question).split()).rstrip(".!? ")
+        if key not in route_cache:
+            route_cache[key] = await route(key)
+            embedding_failed = route_cache[key][1] is None
+        return route_cache[key]
+
+    semantic_route = route_once if router.ready else None
+    questions = await question_parts(message, semantic_route)
     if len(questions) == 1:
-        async for event in handle_question(questions[0], msg.history, token, get_profile):
+        async for event in handle_question(questions[0], msg.history, token, get_profile, semantic_route):
             yield event
         return
 
@@ -406,7 +441,7 @@ async def handle(msg: ChatIn, token: str):
     answered = False
     for question in questions:
         try:
-            async for event in handle_question(question, history, token, get_profile):
+            async for event in handle_question(question, history, token, get_profile, semantic_route):
                 if event.get("text") == OUTSIDE_TEXT:
                     continue
                 answered = answered or event["type"] != "status"
@@ -424,7 +459,7 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": OUTSIDE_TEXT}
 
 
-async def handle_question(message: str, history: list[dict], token: str, get_profile):
+async def handle_question(message: str, history: list[dict], token: str, get_profile, semantic_route=None):
     normalized = normalize_question(message)
     request = " ".join(normalized.split()).rstrip(".!? ")
     request = SHORT_QUESTIONS.get(request, request).casefold()
@@ -437,12 +472,60 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         return
     request = GREETING_PREFIX.sub("", request)
     request = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", request)
-    if request in {"оператор", "специалист", "позовите оператора", "соедините с оператором"}:
-        yield operator_offer(message)
-        return
     if re.fullmatch(r"(?:как |хочу )?пополнить (?:баланс|сч[её]т)", request):
         yield {"type": "message", "text": "Откройте пополнение, укажите сумму и завершите оплату на платёжной странице.",
                "buttons": [{"kind": "topup", "label": "Пополнить баланс"}]}
+        return
+    previous_questions = [
+        item["content"][:500]
+        for item in history[-4:]
+        if item.get("role") == "user" and isinstance(item.get("content"), str)
+        and not has_phone(normalize_question(item["content"]))
+        and not SUBSCRIBER_REFERENCE.search(normalize_question(item["content"]))
+    ]
+    if PAYMENT_DETAILS.match(request):
+        payment_context = []
+        for previous in reversed(previous_questions):
+            previous = normalize_question(previous).strip()
+            payment_context.append(previous)
+            previous_intent, score = await semantic_route(previous) if semantic_route else (None, None)
+            is_missing_payment = previous_intent == "payment_missing" if score is not None else re.search(
+                SCENARIO_ROUTES["payment_missing"], previous
+            )
+            if is_missing_payment:
+                yield {"type": "status", "label": "Ищу платёж по этому номеру…"}
+                for event in payments_answer(await get_profile(), request, message, missing=True,
+                                             previous_requests=payment_context):
+                    yield event
+                return
+            if not PAYMENT_DETAILS.match(previous):
+                break
+
+    roaming_followup = (
+        request.startswith("а ") and len(request) < 80 and DESTINATION.search(request)
+        and any(ROAMING_TOPIC.search(q.casefold()) for q in previous_questions)
+    )
+    if roaming_followup:
+        yield {"type": "status", "label": "Проверяю условия роуминга…"}
+        yield await roaming_answer(request, token, message)
+        return
+    if semantic_route is not None:
+        intent, score = await semantic_route(request)
+        if score is not None:
+            events = (
+                dispatch_intent(intent, request, message, token, get_profile)
+                if intent else classify_question(request, message, token, get_profile, previous_questions)
+            )
+            async for event in events:
+                yield event
+            return
+    async for event in regex_question(request, message, token, get_profile, previous_questions):
+        yield event
+
+
+async def regex_question(request, message, token, get_profile, previous_questions):
+    if request in {"оператор", "специалист", "позовите оператора", "соедините с оператором"}:
+        yield operator_offer(message)
         return
     if INTERNET_SYMPTOM.search(request):
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
@@ -478,52 +561,23 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
                 yield event
             return
 
-    query = message[:500]
-    previous_questions = [
-        item["content"][:500]
-        for item in history[-4:]
-        if item.get("role") == "user" and isinstance(item.get("content"), str)
-        and not has_phone(normalize_question(item["content"]))
-        and not SUBSCRIBER_REFERENCE.search(normalize_question(item["content"]))
-    ]
-    if APN_TOPIC.search(request):
-        yield {"type": "message", "text": "1. Откройте настройки SIM Мотива. На Android найдите раздел «Точки доступа (APN)». "
-               "На iPhone откройте «Сотовая связь» → «Сотовая сеть передачи данных», если этот пункт доступен.\n"
-               "2. В поле APN для мобильных данных введите **inet.ycc.ru**. Сохраните настройки.\n"
-               "3. Выключите и снова включите мобильные данные."}
+    if APN_TOPIC.search(request) or HOTSPOT_TOPIC.search(request):
+        intent = "apn" if APN_TOPIC.search(request) else "hotspot"
+        async for event in dispatch_intent(intent, request, message, token, get_profile):
+            yield event
         return
-    if HOTSPOT_TOPIC.search(request):
-        yield {"type": "message", "text": "Включите мобильные данные на SIM Мотива. На Android откройте "
-               "«Точка доступа» или «Модем и точка доступа», на iPhone — «Режим модема». "
-               "Включите раздачу по Wi‑Fi и подключите второе устройство к этой сети. "
-               "Если пункт недоступен или интернет на втором устройстве не работает, проверьте APN.",
-               "buttons": [{"kind": "reply", "label": "Настройки APN", "text": "APN"}]}
-        return
-    roaming_followup = (
-        request.startswith("а ") and len(request) < 80 and DESTINATION.search(request)
-        and any(ROAMING_TOPIC.search(q.casefold()) for q in previous_questions)
-    )
-    if ROAMING_TOPIC.search(request) or roaming_followup:
+    if ROAMING_TOPIC.search(request):
         yield {"type": "status", "label": "Проверяю условия роуминга…"}
         yield await roaming_answer(request, token, message)
         return
     if re.fullmatch(r"(?:посоветуй (?:мне )?фильм(?: про [а-яё -]+)?|какая (?:завтра |сегодня )?погода)", request):
         yield {"type": "message", "text": OUTSIDE_TEXT}
         return
-    if PAYMENT_DETAILS.match(request):
-        payment_context = []
-        for previous in reversed(previous_questions):
-            previous = normalize_question(previous).strip()
-            payment_context.append(previous)
-            if re.search(SCENARIO_ROUTES["payment_missing"], previous):
-                yield {"type": "status", "label": "Ищу платёж по этому номеру…"}
-                for event in payments_answer(await get_profile(), request, message, missing=True,
-                                             previous_requests=payment_context):
-                    yield event
-                return
-            if not PAYMENT_DETAILS.match(previous):
-                break
+    async for event in classify_question(request, message, token, get_profile, previous_questions, legacy=True):
+        yield event
 
+
+async def classify_question(request, message, token, get_profile, previous_questions, *, legacy=False):
     yield {"type": "status", "label": "Разбираю вопрос…"}
     prompt = (
         "Ты классификатор поддержки мобильного оператора Мотив. Ответ содержит только поле intent. "
@@ -541,10 +595,13 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         "clarify для приветствия или неясной темы, "
         "charges для списаний и детализации, payments для истории платежей, payment_missing для незачисленного платежа, "
         "voice если не проходят звонки, services для списка активных услуг. "
+        "tariff — название текущего тарифа, charge — дата следующего списания, "
+        "charge_funds — хватит ли средств на абонплату, packs — остатки минут, SMS или интернета. "
+        "service_change — просьба подключить или отключить конкретную услугу, "
+        "apn — настройка точки доступа, hotspot — раздача интернета, roaming — условия роуминга. "
         "refund для просьбы вернуть деньги или платёж, operator для других задач Мотива, "
         "foreign для запроса данных чужого номера. /no_think"
     )
-    await get_profile()
     try:
         reply = await llm([
             {"role": "system", "content": prompt},
@@ -562,12 +619,47 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
     except ValidationError:
         intent = "clarify"
 
-    if intent in ("outside", "clarify") and SUPPORT_TOPIC.search(query.casefold()):
+    if legacy and intent in ("outside", "clarify") and SUPPORT_TOPIC.search(message[:500].casefold()):
         intent = "help"
 
-    if intent == "balance":
-        async for event in profile_card("balance", None, get_profile):
+    async for event in dispatch_intent(intent, request, message, token, get_profile):
+        yield event
+
+
+async def dispatch_intent(intent, request, message, token, get_profile):
+    if intent in PROFILE_CARDS:
+        unit = re.search(r"\b(?:" + "|".join(PACK_UNITS) + r")\b", request) if intent == "packs" else None
+        async for event in profile_card(intent, unit, get_profile):
             yield event
+        return
+    if intent == "service_change":
+        slot_text = re.sub(r"^нет[, ]+", "", without_question_intro(request))
+        slot_text = re.sub(r"^(?:атключи|деактивируй)\b", "отключи", slot_text)
+        slot_text = re.sub(r"^(?:активируй|добавь)\b", "подключи", slot_text)
+        service = SERVICE_REQUEST.fullmatch(slot_text)
+        if service:
+            yield {"type": "status", "label": "Проверяю доступные услуги…"}
+            async for event in account_answer(intent, request, message, get_profile, service):
+                yield event
+        else:
+            yield {"type": "message", "text": "Уточните действие и название услуги. Например, «Отключить гороскоп»."}
+        return
+    if intent == "roaming":
+        yield {"type": "status", "label": "Проверяю условия роуминга…"}
+        yield await roaming_answer(request, token, message)
+        return
+    if intent == "apn":
+        yield {"type": "message", "text": "1. Откройте настройки SIM Мотива. На Android найдите раздел «Точки доступа (APN)». "
+               "На iPhone откройте «Сотовая связь» → «Сотовая сеть передачи данных», если этот пункт доступен.\n"
+               "2. В поле APN для мобильных данных введите **inet.ycc.ru**. Сохраните настройки.\n"
+               "3. Выключите и снова включите мобильные данные."}
+        return
+    if intent == "hotspot":
+        yield {"type": "message", "text": "Включите мобильные данные на SIM Мотива. На Android откройте "
+               "«Точка доступа» или «Модем и точка доступа», на iPhone — «Режим модема». "
+               "Включите раздачу по Wi‑Fi и подключите второе устройство к этой сети. "
+               "Если пункт недоступен или интернет на втором устройстве не работает, проверьте APN.",
+               "buttons": [{"kind": "reply", "label": "Настройки APN", "text": "APN"}]}
         return
     if intent == "internet":
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
@@ -580,7 +672,7 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         return
     if intent == "help":
         yield {"type": "status", "label": "Ищу в базе знаний Мотива…"}
-        yield await kb_answer(query, token, message)
+        yield await kb_answer(message[:500], token, message)
         return
     elif intent == "outside":
         text = OUTSIDE_TEXT
@@ -637,9 +729,8 @@ async def chat(body: ChatIn, authorization: str = Header(...)):
                 yield sse(ev)
         except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
             yield sse({"type": "error", "text": f"Стенд вернул ошибку {e.response.status_code}."})
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
+        except Exception:
+            logger.exception("Chat handling failed")
             yield sse({
         "type": "error",
         "text": "Не удалось обработать вопрос. Попробуйте ещё раз."
