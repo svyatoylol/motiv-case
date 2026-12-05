@@ -86,7 +86,11 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setBusy(true);
     setWaiting(true);
     let stepsId = null;
-    const closeSteps = () => { if (stepsId) patch(stepsId, (m) => ({ ...m, done: true })); };
+    const closeSteps = () => {
+      if (!stepsId) return;
+      patch(stepsId, (m) => ({ ...m, done: true }));
+      stepsId = null;
+    };
     try {
       for await (const ev of runAgent({ message: text, history, token: getToken(), signal })) {
         if (signal.aborted) return;
@@ -94,8 +98,9 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         if (!ev || !ev.type) continue;
         if (ev.type === 'status') {
           if (!stepsId) {
-            stepsId = nid();
-            setMessages((prev) => [...prev, { id: stepsId, role: 'assistant', steps: [ev.label], time: now() }]);
+            const id = nid();
+            stepsId = id;
+            setMessages((prev) => [...prev, { id, role: 'assistant', steps: [ev.label], time: now() }]);
           } else {
             patch(stepsId, (m) => ({ ...m, steps: [...m.steps, ev.label] }));
           }

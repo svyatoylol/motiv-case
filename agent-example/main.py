@@ -93,6 +93,7 @@ PROFILE_CARDS = {
     "packs": ("Проверяю остатки пакетов…", "Остатки пакетов"),
 }
 CLARIFY_TEXT = "С чем помочь?"
+OUTSIDE_TEXT = "Я помогаю с услугами Мотива. Можно спросить о балансе, связи или настройках."
 CLARIFY_BUTTONS = [
     {"kind": "reply", "label": "Не работает интернет", "text": "Не работает интернет"},
     {"kind": "reply", "label": "Почему списали деньги?", "text": "Почему списали деньги?"},
@@ -120,10 +121,21 @@ APN_TOPIC = re.compile(r"\bapn\b|настрой\w* точк\w* доступа")
 HOTSPOT_TOPIC = re.compile(r"\bрежим\w* модема\b|\bразда\w*(?: мобильн\w*)? интернет\w*\b")
 ROAMING_TOPIC = re.compile(r"\bроуминг\w*\b")
 DESTINATION = re.compile(r"\b(?:в|во|из|по)\s+([а-яёa-z][а-яёa-z-]*(?:\s+[а-яёa-z][а-яёa-z-]*){0,2})$")
+QUESTION_SEPARATOR = re.compile(r"([!?;]+\s*|\.(?=\s)\s*|\n+|,?\s+(?:и|плюс|а(?:\s+ещ[её])?)\s+|,\s+)", re.I)
+QUESTION_START = re.compile(
+    r"^(?:почему|за что|сколько|какой|какая|какие|когда|где|как|покажи\w*|проверь\w*|"
+    r"скажи\w*|подключи\w*|отключи\w*|верни\w*|смени\w*|заблокируй\w*|разблокируй\w*)\b"
+)
+SHORT_QUESTIONS = {
+    "списания": "Последние списания",
+    "списаний": "Последние списания",
+    "дату списания": "Дата списания",
+    "остаток пакета": "Остатки пакетов",
+}
 
 
-async def account_answer(intent, request, question, token, service=None):
-    profile = await read_stand("/profile", token)
+async def account_answer(intent, request, question, get_profile, service=None):
+    profile = await get_profile()
     if intent == "charges":
         yield charges_answer(profile, request, question)
     elif intent in ("payments", "payment_missing"):
@@ -263,10 +275,45 @@ def profile_rows(profile: dict, route: str, match: re.Match) -> list[dict]:
     return rows
 
 
+def normalize_question(message):
+    return "".join(char for char in unicodedata.normalize("NFKC", message).casefold()
+                   if unicodedata.category(char) != "Cf")
+
+
+def question_parts(message):
+    normalized = " ".join(normalize_question(message).split()).rstrip(".!? ")
+    if re.fullmatch(r"нет ни (?:мобильного )?интернета,? ни (?:звонков|голосовой связи)", normalized):
+        message = "Не работает интернет. Не проходят звонки"
+    parts = QUESTION_SEPARATOR.split(message)
+    questions = []
+    current = parts[0]
+    for separator, part in zip(parts[1::2], parts[2::2]):
+        part = re.sub(r"^\s*и\s+", "", part, flags=re.I)
+        candidate = " ".join(normalize_question(part).split()).rstrip(".!? ")
+        if candidate in {"связь", "связи", "звонки", "звонков", "голосовая связь"} and INTERNET_SYMPTOM.search(
+            normalize_question(current)
+        ):
+            part = "Не проходят звонки"
+            candidate = part.casefold()
+        match = any(re.fullmatch(pattern, candidate) for pattern in FAST_PROFILE_ROUTES.values())
+        scenario = any(re.search(pattern, candidate) for pattern in SCENARIO_ROUTES.values())
+        if current.strip() and candidate and (
+            candidate in SHORT_QUESTIONS or match or scenario or QUESTION_START.search(candidate)
+            or INTERNET_SYMPTOM.search(candidate) or APN_TOPIC.fullmatch(candidate)
+            or HOTSPOT_TOPIC.fullmatch(candidate) or candidate == "роуминг"
+        ):
+            questions.append(current.strip())
+            current = SHORT_QUESTIONS.get(candidate, part)
+        else:
+            current += separator + part
+    if current.strip():
+        questions.append(current.strip())
+    return questions or [message]
+
+
 async def handle(msg: ChatIn, token: str):
     message = msg.message.strip()
-    normalized = unicodedata.normalize("NFKC", message).casefold()
-    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Cf")
+    normalized = normalize_question(message)
     if PHONE_NUMBER.search(normalized):
         yield {"type": "message", "text": "Я работаю с номером, под которым вы вошли. Повторите вопрос без номера телефона."}
         return
@@ -274,7 +321,46 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": "Я могу помочь только с номером, под которым вы вошли."}
         return
 
+    profile = None
+
+    async def get_profile():
+        nonlocal profile
+        if profile is None:
+            profile = await read_stand("/profile", token)
+        return profile
+
+    questions = question_parts(message)
+    if len(questions) == 1:
+        async for event in handle_question(questions[0], msg.history, token, get_profile):
+            yield event
+        return
+
+    history = list(msg.history)
+    answered = False
+    for question in questions:
+        try:
+            async for event in handle_question(question, history, token, get_profile):
+                if event.get("text") == OUTSIDE_TEXT:
+                    continue
+                answered = answered or event["type"] != "status"
+                yield event
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {401, 403}:
+                raise
+            yield {"type": "error", "text": "Стенд не смог ответить на один из вопросов."}
+            answered = True
+        except (httpx.RequestError, RuntimeError):
+            yield {"type": "error", "text": "Один из вопросов не удалось проверить."}
+            answered = True
+        history.append({"role": "user", "content": question})
+    if not answered:
+        yield {"type": "message", "text": OUTSIDE_TEXT}
+
+
+async def handle_question(message: str, history: list[dict], token: str, get_profile):
+    normalized = normalize_question(message)
     request = " ".join(normalized.split()).rstrip(".!? ")
+    request = SHORT_QUESTIONS.get(request, request).casefold()
     if REFUND_REQUEST.search(request):
         yield operator_offer(message, refund=True)
         return
@@ -293,7 +379,7 @@ async def handle(msg: ChatIn, token: str):
         return
     if INTERNET_SYMPTOM.search(request):
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
-        yield diagnosis(await read_stand("/profile", token), message)
+        yield diagnosis(await get_profile(), message)
         return
     for route, pattern in FAST_PROFILE_ROUTES.items():
         match = re.fullmatch(pattern, request)
@@ -301,7 +387,7 @@ async def handle(msg: ChatIn, token: str):
             continue
         status, title = PROFILE_CARDS[route]
         yield {"type": "status", "label": status}
-        profile = await read_stand("/profile", token)
+        profile = await get_profile()
         rows = profile_rows(profile, route, match)
         if rows:
             yield {"type": "card", "title": title, "rows": rows}
@@ -315,20 +401,20 @@ async def handle(msg: ChatIn, token: str):
             yield operator_offer(message, text="Смену тарифа, перенос и блокировку номера поможет оформить оператор.")
         else:
             yield {"type": "status", "label": "Проверяю данные по вашему номеру…"}
-            async for event in account_answer(scenario, request, message, token):
+            async for event in account_answer(scenario, request, message, get_profile):
                 yield event
         return
     service = SERVICE_REQUEST.fullmatch(request)
     if service and not HOTSPOT_TOPIC.search(request) and not APN_TOPIC.search(request):
         yield {"type": "status", "label": "Проверяю доступные услуги…"}
-        async for event in account_answer("service_change", request, message, token, service):
+        async for event in account_answer("service_change", request, message, get_profile, service):
             yield event
         return
 
     query = message[:500]
     previous_questions = [
         item["content"][:500]
-        for item in msg.history[-4:]
+        for item in history[-4:]
         if item.get("role") == "user" and isinstance(item.get("content"), str)
         and not PHONE_NUMBER.search(item["content"]) and not SUBSCRIBER_REFERENCE.search(item["content"].casefold())
     ]
@@ -361,7 +447,7 @@ async def handle(msg: ChatIn, token: str):
         yield await roaming_answer(request, token, message)
         return
     if re.fullmatch(r"(?:посоветуй (?:мне )?фильм(?: про [а-яё -]+)?|какая (?:завтра |сегодня )?погода)", request):
-        yield {"type": "message", "text": "Я помогаю с услугами Мотива. Можно спросить о балансе, связи или настройках."}
+        yield {"type": "message", "text": OUTSIDE_TEXT}
         return
 
     yield {"type": "status", "label": "Разбираю вопрос…"}
@@ -381,7 +467,7 @@ async def handle(msg: ChatIn, token: str):
         "refund для просьбы вернуть деньги или платёж, operator для других задач Мотива, "
         "foreign для запроса данных чужого номера. /no_think"
     )
-    await read_stand("/profile", token)
+    await get_profile()
     try:
         reply = await llm([
             {"role": "system", "content": prompt},
@@ -406,11 +492,11 @@ async def handle(msg: ChatIn, token: str):
         return
     if intent == "internet":
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
-        yield diagnosis(await read_stand("/profile", token), message)
+        yield diagnosis(await get_profile(), message)
         return
     if intent in ("charges", "payments", "payment_missing", "voice", "services"):
         yield {"type": "status", "label": "Проверяю данные по вашему номеру…"}
-        async for event in account_answer(intent, request, message, token):
+        async for event in account_answer(intent, request, message, get_profile):
             yield event
         return
     if intent == "help":
@@ -418,7 +504,7 @@ async def handle(msg: ChatIn, token: str):
         yield await kb_answer(query, token, message)
         return
     elif intent == "outside":
-        text = "Я помогаю с услугами Мотива. Можно спросить о балансе, связи или настройках."
+        text = OUTSIDE_TEXT
     elif intent == "foreign":
         text = "Я могу показать данные только вашего номера."
     elif intent in ("operator", "refund"):
