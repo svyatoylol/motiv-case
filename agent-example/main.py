@@ -20,7 +20,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from internet import INTERNET_SYMPTOM, diagnosis, money, number, total
-from scenarios import SERVICE_REQUEST, charges_answer, find_services, operator_offer, payments_answer, services_answer
+from scenarios import (
+    AMOUNT, EXPLICIT_DATE, NAMED_DATE, SERVICE_REQUEST, charges_answer, find_services,
+    operator_offer, payments_answer, services_answer,
+)
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -88,6 +91,10 @@ FAST_PROFILE_ROUTES = {
         r"дата (?:следующего )?списания(?: абонплаты)?"
         r"|когда (?:следующее списание(?: абонплаты)?|(?:спишется|спишут) (?:абонплат[ау]|плату за тариф))"
     ),
+    "charge_funds": (
+        r"(?:.*\b)?(?:хватит|достаточно)\b.{0,80}\b(?:абонплат\w*|списани\w*|"
+        r"плат[её]ж\w*|плат[уы] за тариф|оплат\w* (?:тариф\w*|связ\w*))\b.*"
+    ),
         "packs": (
     r"(?:"
     r"остатки(?: пакетов)?"
@@ -108,6 +115,7 @@ PROFILE_CARDS = {
     "balance": ("Проверяю баланс…", "Ваш баланс"),
     "tariff": ("Проверяю тариф…", "Ваш тариф"),
     "charge": ("Проверяю дату списания…", "Следующее списание"),
+    "charge_funds": ("Сравниваю баланс с абонплатой…", "Хватит ли денег на абонплату"),
     "packs": ("Проверяю остатки пакетов…", "Остатки пакетов"),
 }
 GREETING_PREFIX = re.compile(r"^(?:здравствуйте|добрый день|доброе утро|добрый вечер|привет)[!,.:\s]+", re.I)
@@ -137,12 +145,15 @@ SCENARIO_ROUTES = {
                 r"|перенос\w* номера|перенести номер)\b",
 }
 APN_TOPIC = re.compile(r"\bapn\b|настрой\w* точк\w* доступа")
+PAYMENT_DETAILS = re.compile(
+    rf"^(?:(?:а|это было|дата|сумма)\s+)?(?:{AMOUNT.pattern}|{EXPLICIT_DATE.pattern}|{NAMED_DATE.pattern}|сегодня|вчера|позавчера)"
+)
 HOTSPOT_TOPIC = re.compile(r"\bрежим\w* модема\b|\bразда\w*(?: мобильн\w*)? интернет\w*\b")
 ROAMING_TOPIC = re.compile(r"\bроуминг\w*\b")
 DESTINATION = re.compile(r"\b(?:в|во|из|по)\s+([а-яёa-z][а-яёa-z-]*(?:\s+[а-яёa-z][а-яёa-z-]*){0,2})$")
 QUESTION_SEPARATOR = re.compile(r"([!?;]+\s*|\.(?=\s)\s*|\n+|,?\s+(?:и|плюс|а(?:\s+ещ[её])?)\s+|,\s+)", re.I)
 QUESTION_START = re.compile(
-    r"^(?:почему|за что|сколько|какой|какая|какие|когда|где|как|покажи\w*|проверь\w*|"
+    r"^(?:почему|за что|сколько|какой|какая|какие|когда|где|как|хватит|достаточно|покажи\w*|проверь\w*|"
     r"скажи\w*|подключи\w*|отключи\w*|верни\w*|смени\w*|заблокируй\w*|разблокируй\w*)\b"
 )
 SHORT_QUESTIONS = {
@@ -284,6 +295,15 @@ def profile_rows(profile: dict, route: str, match: re.Match) -> list[dict]:
     if route == "charge":
         date = plan.get("nextChargeDate") or roaming.get("charge_date")
         return [{"label": "Дата", "value": date}] if date else []
+    if route == "charge_funds":
+        balance = total(item.get("sum") for item in billing.get("balance") or [])
+        fee = number(((roaming.get("tariff") or {}).get("constructor") or {}).get("abon"))
+        if balance is None or fee is None:
+            return []
+        shortfall = fee - balance
+        result = "По текущему балансу хватает" if shortfall <= 0 else f"Не хватает {money(shortfall)}"
+        return [{"label": "Результат", "value": result}, {"label": "На счёте", "value": money(balance)},
+                {"label": "Абонплата", "value": money(fee)}]
 
     requested_unit = PACK_UNITS.get(match.group("unit"))
     rows = []
@@ -452,17 +472,10 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         and not SUBSCRIBER_REFERENCE.search(normalize_question(item["content"]))
     ]
     if APN_TOPIC.search(request):
-        yield {"type": "status", "label": "Проверяю настройки APN по базе знаний…"}
-        try:
-            answer = await kb_answer("APN", token, message)
-        except httpx.HTTPError:
-            answer = {}
-        if "inet.ycc.ru" in answer.get("text", "").casefold():
-            yield answer
-        else:
-            yield {"type": "message", "text": "Откройте настройки мобильной сети для SIM Мотива и проверьте точку доступа. "
-                   "Для обычного мобильного интернета укажите APN **inet.ycc.ru**. Сохраните настройки "
-                   "и выключите и снова включите мобильные данные."}
+        yield {"type": "message", "text": "1. Откройте настройки SIM Мотива. На Android найдите раздел «Точки доступа (APN)». "
+               "На iPhone откройте «Сотовая связь» → «Сотовая сеть передачи данных», если этот пункт доступен.\n"
+               "2. В поле APN для мобильных данных введите **inet.ycc.ru**. Сохраните настройки.\n"
+               "3. Выключите и снова включите мобильные данные."}
         return
     if HOTSPOT_TOPIC.search(request):
         yield {"type": "message", "text": "Включите мобильные данные на SIM Мотива. На Android откройте "
@@ -482,6 +495,19 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
     if re.fullmatch(r"(?:посоветуй (?:мне )?фильм(?: про [а-яё -]+)?|какая (?:завтра |сегодня )?погода)", request):
         yield {"type": "message", "text": OUTSIDE_TEXT}
         return
+    if PAYMENT_DETAILS.match(request):
+        payment_context = []
+        for previous in reversed(previous_questions):
+            previous = normalize_question(previous).strip()
+            payment_context.append(previous)
+            if re.search(SCENARIO_ROUTES["payment_missing"], previous):
+                yield {"type": "status", "label": "Ищу платёж по этому номеру…"}
+                for event in payments_answer(await get_profile(), request, message, missing=True,
+                                             previous_requests=payment_context):
+                    yield event
+                return
+            if not PAYMENT_DETAILS.match(previous):
+                break
 
     yield {"type": "status", "label": "Разбираю вопрос…"}
     prompt = (

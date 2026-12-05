@@ -1,13 +1,17 @@
 """Ответы по детализации, платежам и каталогу услуг текущего абонента."""
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from internet import money, number, service_button
 
 
 AMOUNT = re.compile(r"\b(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*|р\.?)(?!\w)")
 EXPLICIT_DATE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?(?!\d)")
+MONTHS = {name: index for index, name in enumerate(
+    "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(), 1
+)}
+NAMED_DATE = re.compile(r"\b(\d{1,2})\s+(" + "|".join(MONTHS) + r")\b(?:\s+(\d{4})\b)?")
 SERVICE_REQUEST = re.compile(
     r"(?:(?:как|хочу) )?(?P<verb>подключи(?:те|ть)?|отключи(?:те|ть)?|включи(?:те|ть)?|выключи(?:те|ть)?)"
     r"(?: мне)?(?: услугу| подписку)?(?: (?P<name>.+))?"
@@ -42,6 +46,10 @@ def date_filter(question):
         if parsed is None:
             raise ValueError("invalid calendar date")
         return parsed
+    match = NAMED_DATE.search(question)
+    if match:
+        day, month, year = match.groups()
+        return date(int(year or today.year), MONTHS[month], int(day))
     if re.search(r"\bпозавчера\b", question):
         return today - timedelta(days=2)
     if re.search(r"\bвчера\b", question):
@@ -108,9 +116,15 @@ def charges_answer(profile, request, question):
             "rows": operations, "buttons": buttons[:3] + handoff}
 
 
-def payments_answer(profile, request, question, *, missing=False):
+def payments_answer(profile, request, question, *, missing=False, previous_requests=()):
     try:
         amount, day = payment_filter(request)
+        for previous_request in previous_requests:
+            if amount is not None and day is not None:
+                break
+            previous_amount, previous_day = payment_filter(previous_request)
+            amount = previous_amount if amount is None else amount
+            day = previous_day if day is None else day
     except ValueError:
         yield {"type": "message", "text": "Такой даты в календаре нет. Уточните дату в формате ДД.ММ.ГГГГ."}
         return
@@ -124,8 +138,11 @@ def payments_answer(profile, request, question, *, missing=False):
         return
     if missing and amount is None and day is None:
         yield {"type": "message", "text": "Вот последние платежи на этом номере. Укажите дату и сумму платежа, который ищете."}
-    elif missing:
+    elif missing and day is not None and amount is not None:
         yield {"type": "message", "text": "В биллинге есть запись по указанным параметрам. Сверьте её с чеком."}
+    elif missing:
+        needed = "дату" if day is None else "сумму"
+        yield {"type": "message", "text": f"Вот платежи по указанным данным. Уточните {needed} платежа, чтобы проверить совпадение."}
     buttons = operator_offer(question, checked=["Последние платежи по текущему номеру"])["buttons"] if missing else []
     yield {"type": "card", "title": "Платежи по номеру", "rows": [
         {"label": f"{payment_day:%d.%m.%Y} · {item.get('type') or 'Пополнение'}", "value": money(value)}
@@ -169,6 +186,8 @@ def services_answer(profile, action, name, question):
             for item in active
             for price in [number(item.get("price_rub"))]
         ]}
+    if action == "deactivate" and words(name) in {"подписки", "платные подписки", "все подписки", "все платные подписки"}:
+        return subscription_choices(profile, services, question)
     choices = find_services(services, name)
     verb = "Подключить" if action == "activate" else "Отключить"
     if not choices:
@@ -200,3 +219,27 @@ def services_answer(profile, action, name, question):
     if service.get("conditions"):
         rows.append({"label": "Условия", "value": str(service["conditions"])})
     return {"type": "card", "title": service_name, "rows": rows, "buttons": [button]}
+
+
+def subscription_choices(profile, services, question):
+    rows = []
+    buttons = []
+    for service in services:
+        name = str(service.get("name") or "")
+        normalized = words(name)
+        price = number(service.get("price_rub"))
+        if not service.get("is_active") or price is None or price <= 0:
+            continue
+        if "подписка" not in normalized.split() and normalized != "мелодия вместо гудка":
+            continue
+        rows.append({"label": name, "value": money(price)})
+        service_id = str(service.get("id", ""))
+        if service_id.isdecimal():
+            button = service_button(profile, int(service_id), "deactivate", f"Отключить: {name}")
+            if button:
+                buttons.append(button)
+
+    if not rows:
+        return operator_offer(question, text="В каталоге этого номера не найдено активных платных подписок.")
+    handoff = operator_offer(question, checked=["Каталог услуг текущего номера"])["buttons"]
+    return {"type": "card", "title": "Активные платные подписки", "rows": rows, "buttons": buttons + handoff}
