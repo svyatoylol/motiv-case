@@ -45,6 +45,15 @@ CASES += [
     ("проверь баланс телефона 9001234567 и покажи тариф", ("foreign",)),
 ]
 
+# The whole-message intent is used when clauses are too short or one is off-topic.
+UNSPLIT_INTENTS = {
+    "проверь баланс и почему списали деньги": "charges",
+    "Какая завтра погода и почему у меня списали деньги?": "charges",
+    "покажи баланс и сколько у меня осталось минут": "packs",
+}
+SEMANTIC_CASES = [(phrase, (UNSPLIT_INTENTS[phrase],) if phrase in UNSPLIT_INTENTS else expected)
+                  for phrase, expected in CASES]
+
 
 def observe(monkeypatch, phrase):
     observed = []
@@ -99,15 +108,15 @@ def observe(monkeypatch, phrase):
     return tuple(observed), bool(model_calls)
 
 
-@pytest.mark.parametrize(("phrase", "expected"), CASES)
+@pytest.mark.parametrize(("phrase", "expected"), SEMANTIC_CASES)
 def test_routing(monkeypatch, semantic_router, phrase, expected):
     actual, _ = observe(monkeypatch, phrase)
     assert actual == expected
 
 
-def collect(monkeypatch):
+def collect(monkeypatch, cases=CASES):
     rows = []
-    for phrase, expected in CASES:
+    for phrase, expected in cases:
         with monkeypatch.context() as case:
             actual, used_llm = observe(case, phrase)
         rows.append((phrase, "/".join(expected), "/".join(actual), used_llm))
@@ -136,6 +145,7 @@ def install_fixture_router(monkeypatch):
     # These realistic variants are rewritten by client-facing normalization before routing.
     labels.update({"проверь баланс": "balance", "покажи баланс": "balance", "какой мой тариф": "tariff",
                    "какой apn": "apn", "сколько осталось интернета": "packs", "пропал интернет": "internet"})
+    labels.update({main.normalize_question(phrase).rstrip(".!? "): intent for phrase, intent in UNSPLIT_INTENTS.items()})
     positions = {intent: i for i, intent in enumerate(EXAMPLES)}
 
     async def embed(texts):
@@ -209,6 +219,56 @@ def test_indirect_payment_question_stays_together():
     question = "Хочу посмотреть, когда я в последний раз пополнял счёт"
     parts = asyncio.run(main.question_parts(question, route_incomplete_clause))
     assert parts == [question]
+
+
+@pytest.mark.parametrize("question", [
+    "Покажи список того, за что снимали деньги",
+    "Разберись с тем, что произошло вчера",
+    "Вернёмся к тому, что произошло вчера",
+    "Покажи мне то, что списали вчера",
+    "Покажи мой баланс, но сначала объясни расход",
+    "Хочу проверить баланс, хотя недавно пополнял счёт",
+    "Хочу узнать баланс, потому что деньги исчезли",
+    "Хочу узнать баланс. Так как скоро оплата",
+    "Проверь баланс. Почему сняли деньги?",
+    "Покажите мой баланс, что списали?",
+])
+def test_dependency_or_short_clause_is_not_a_boundary(question):
+    async def route_unneeded_clause(clause):
+        pytest.fail(f"Dependent or short clause reached the router: {clause}")
+
+    assert asyncio.run(main.question_parts(question, route_unneeded_clause)) == [question]
+
+
+@pytest.mark.parametrize("right_intent", ["balance", "clarify", "outside", "foreign", None])
+def test_confident_distinct_intents_are_required(right_intent):
+    async def route(clause):
+        return ("balance", 0.95) if clause.startswith("покажи") else (right_intent, 0.95 if right_intent else 0.50)
+
+    question = "Покажи мой баланс. Почему списали деньги?"
+    assert asyncio.run(main.question_parts(question, route)) == [question]
+
+
+def test_off_topic_left_clause_is_not_a_boundary():
+    async def route(clause):
+        assert clause == "какая завтра погода"
+        return "outside", 0.99
+
+    question = "Какая завтра погода? Почему списали деньги?"
+    assert asyncio.run(main.question_parts(question, route)) == [question]
+
+
+def test_two_confident_questions_use_one_embedding_per_side(monkeypatch, semantic_router):
+    question = "Покажи мой баланс, почему списали деньги?"
+    calls = []
+
+    async def route(clause):
+        calls.append(clause)
+        return ("balance" if clause.startswith("покажи") else "charges"), 0.95
+
+    monkeypatch.setattr(main, "route", route)
+    assert observe(monkeypatch, question) == (("balance", "charges"), False)
+    assert calls == ["покажи мой баланс", "почему списали деньги"]
 
 
 def test_fuzzy_service_returns_ambiguity():
@@ -287,7 +347,7 @@ def comparison(monkeypatch):
         if line.startswith("| ") and not line.startswith("| Фраза "):
             phrase, _, _, _, outcome = (part.strip() for part in line.strip("|").split("|"))
             baseline[phrase] = outcome == "OK"
-    rows = collect(monkeypatch)
+    rows = collect(monkeypatch, SEMANTIC_CASES)
     regressions = [phrase for phrase, expected, actual, _ in rows if baseline[phrase] and expected != actual]
     improved = sum(not baseline[phrase] and expected == actual for phrase, expected, actual, _ in rows)
     per_intent = ["", "### Совпадения по одиночным intent", "", "| Intent | Baseline | Semantic |", "|---|---:|---:|"]
@@ -303,6 +363,8 @@ def comparison(monkeypatch):
         "Эмбеддинги — детерминированные one-hot векторы по размеченным фразам. "
         "Неизвестный ввод получает ортогональный вектор. Это проверка проводки и порогов, "
         "а качество реальной модели эмбеддингов этим прогоном не измеряется.",
+        "У трёх составных фраз ожидания semantic обновлены по правилу о минимальной длине "
+        "и исключении посторонних интентов из разделения. Baseline сохраняет прежние ожидания.",
         f"Исправленные маршруты в тесте: {improved}.",
         "Регрессии: " + (", ".join(regressions) if regressions else "нет") + ".",
         *per_intent,

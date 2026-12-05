@@ -353,6 +353,24 @@ def without_question_intro(request):
     return re.sub(rf"^(?:{QUESTION_INTRO.pattern}[,.:\s—-]+)+", "", request)
 
 
+async def semantic_boundary(left, right, semantic_route):
+    left = normalize_question(left).strip().rstrip(",.:;!?—- ")
+    right = normalize_question(right).strip().rstrip(",.:;!?—- ")
+    if len(re.findall(r"\b\w+\b", left)) < 3 or len(re.findall(r"\b\w+\b", right)) < 3:
+        return False
+    if re.search(r"\b(?:того|тем|тому|то)$", left) or re.match(r"(?:но|хотя|потому что|так как)\b", right):
+        return False
+    if not without_question_intro(left + " ").strip():
+        return False
+
+    excluded = {None, "clarify", "outside", "foreign"}
+    left_intent = "refund" if REFUND_REQUEST.search(left) else (await semantic_route(left))[0]
+    if left_intent in excluded:
+        return False
+    right_intent = "refund" if REFUND_REQUEST.search(right) else (await semantic_route(right))[0]
+    return right_intent not in excluded and left_intent != right_intent
+
+
 async def question_parts(message, semantic_route=None):
     normalized = " ".join(normalize_question(message).split()).rstrip(".!? ")
     if re.fullmatch(r"нет ни (?:мобильного )?интернета,? ни (?:звонков|голосовой связи)", normalized):
@@ -361,6 +379,13 @@ async def question_parts(message, semantic_route=None):
     questions = []
     current = parts[0]
     for separator, part in zip(parts[1::2], parts[2::2]):
+        if semantic_route is not None:
+            if await semantic_boundary(current, part, semantic_route):
+                questions.append(current.strip())
+                current = part
+            else:
+                current += separator + part
+            continue
         part = re.sub(r"^\s*и\s+", "", part, flags=re.I)
         candidate = " ".join(normalize_question(part).split()).rstrip(".!? ")
         if candidate in {"связь", "связи", "звонки", "звонков", "голосовая связь"} and INTERNET_SYMPTOM.search(
@@ -373,19 +398,13 @@ async def question_parts(message, semantic_route=None):
         intro_only = not without_question_intro(current_request + " ").strip() or current_request == "нет"
         boundary = candidate in SHORT_QUESTIONS or QUESTION_START.search(candidate)
         if current.strip() and not intro_only and candidate and not boundary:
-            intent, score = None, None
-            if semantic_route is not None and not REFUND_REQUEST.search(candidate):
-                intent, score = await semantic_route(candidate)
-            if score is not None:
-                boundary = intent not in {None, "clarify"}
-            else:
-                candidate_request = without_question_intro(candidate)
-                boundary = (
-                    any(re.fullmatch(pattern, candidate_request) for pattern in FAST_PROFILE_ROUTES.values())
-                    or any(re.search(pattern, candidate) for pattern in SCENARIO_ROUTES.values())
-                    or INTERNET_SYMPTOM.search(candidate) or APN_TOPIC.fullmatch(candidate)
-                    or HOTSPOT_TOPIC.fullmatch(candidate) or candidate == "роуминг"
-                )
+            candidate_request = without_question_intro(candidate)
+            boundary = (
+                any(re.fullmatch(pattern, candidate_request) for pattern in FAST_PROFILE_ROUTES.values())
+                or any(re.search(pattern, candidate) for pattern in SCENARIO_ROUTES.values())
+                or INTERNET_SYMPTOM.search(candidate) or APN_TOPIC.fullmatch(candidate)
+                or HOTSPOT_TOPIC.fullmatch(candidate) or candidate == "роуминг"
+            )
         if current.strip() and not intro_only and candidate and boundary:
             questions.append(current.strip())
             current = SHORT_QUESTIONS.get(candidate, part)
@@ -422,10 +441,13 @@ async def handle(msg: ChatIn, token: str):
 
     async def route_once(question):
         nonlocal embedding_failed
-        if embedding_failed:
-            return None, None
         key = " ".join(normalize_question(question).split()).rstrip(".!? ")
+        key = SHORT_QUESTIONS.get(key, key).casefold()
+        key = GREETING_PREFIX.sub("", key)
+        key = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", key)
         if key not in route_cache:
+            if embedding_failed:
+                return None, None
             route_cache[key] = await route(key)
             embedding_failed = route_cache[key][1] is None
         return route_cache[key]
