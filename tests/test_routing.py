@@ -202,6 +202,15 @@ def test_package_slot_preserves_unit_filter():
     assert rows == [{"label": "Осталось, Мин", "value": "37"}]
 
 
+def test_indirect_payment_question_stays_together():
+    async def route_incomplete_clause(question):
+        pytest.fail(f"An incomplete clause must not be routed separately: {question}")
+
+    question = "Хочу посмотреть, когда я в последний раз пополнял счёт"
+    parts = asyncio.run(main.question_parts(question, route_incomplete_clause))
+    assert parts == [question]
+
+
 def test_fuzzy_service_returns_ambiguity():
     from scenarios import find_services, services_answer
 
