@@ -17,9 +17,7 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-http://docker.internal}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-qwen3:4b}
-      EMBED_BASE_URL: ${EMBED_BASE_URL:-}
-      EMBED_API_KEY: ${EMBED_API_KEY:-}
-      EMBED_MODEL: ${EMBED_MODEL:-}
-      ROUTER_MODE: ${ROUTER_MODE:-semantic}
-      CONFIDENCE: ${CONFIDENCE:-0.80}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports: ["8000:8000"]
+
