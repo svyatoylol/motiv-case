@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -7,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent-example"))
 import main
+from router import EXAMPLES, SemanticRouter
 
 
 PHRASES = {
@@ -98,7 +100,7 @@ def observe(monkeypatch, phrase):
 
 
 @pytest.mark.parametrize(("phrase", "expected"), CASES)
-def test_routing(monkeypatch, phrase, expected):
+def test_routing(monkeypatch, semantic_router, phrase, expected):
     actual, _ = observe(monkeypatch, phrase)
     assert actual == expected
 
@@ -112,14 +114,156 @@ def collect(monkeypatch):
     return rows
 
 
-def report(path, title, rows):
+@pytest.fixture
+def semantic_router(monkeypatch):
+    return install_fixture_router(monkeypatch)
+
+
+def install_fixture_router(monkeypatch):
+    """Class-coded vectors exercise routing mechanics deterministically, without an embedding service."""
+    instance = SemanticRouter()
+    instance.mode = "semantic"
+    instance.model = "fixture"
+    instance.base_url = "http://unused.test/v1"
+    instance.confidence = 0.80
+    labels = {
+        main.normalize_question(text): intent
+        for intent, texts in {key: phrases + tuple(PHRASES[key]) for key, phrases in EXAMPLES.items()}.items()
+        for text in texts
+    }
+    labels.update({"какая завтра погода": "outside", "почему у меня списали деньги": "charges",
+                   "не проходят звонки": "voice", "не работает интернет": "internet"})
+    # These realistic variants are rewritten by client-facing normalization before routing.
+    labels.update({"проверь баланс": "balance", "покажи баланс": "balance", "какой мой тариф": "tariff",
+                   "какой apn": "apn", "сколько осталось интернета": "packs", "пропал интернет": "internet"})
+    positions = {intent: i for i, intent in enumerate(EXAMPLES)}
+
+    async def embed(texts):
+        result = []
+        for text in texts:
+            normal = main.normalize_question(text).rstrip(".!? ")
+            label = labels.get(normal)
+            if label is None:
+                label = labels.get(main.without_question_intro(normal))
+            vector = [0.0] * (len(positions) + 1)
+            vector[positions.get(label, len(positions))] = 1.0
+            result.append(tuple(vector))
+        return result
+
+    monkeypatch.setattr(instance, "embed", embed)
+    asyncio.run(instance.initialize())
+    # Keep two ambiguous queries orthogonal after indexing the examples.
+    labels.pop("хм")
+    labels.pop("есть проблема")
+    monkeypatch.setattr(main, "router", instance)
+    monkeypatch.setattr(main, "route", instance.route)
+    return instance
+
+
+def test_embedding_failure_uses_regex(monkeypatch, semantic_router):
+    async def broken_embedding(texts):
+        raise ValueError("Invalid fixture embedding")
+
+    monkeypatch.setattr(semantic_router, "embed", broken_embedding)
+    assert observe(monkeypatch, "мой тариф") == (("tariff",), False)
+
+
+def test_low_confidence_uses_llm_without_profile(monkeypatch, semantic_router):
+    async def classify(messages, **kwargs):
+        return '{"intent":"hotspot"}'
+
+    async def unavailable_profile(*args, **kwargs):
+        pytest.fail("A help-only classification should not load /profile")
+
+    monkeypatch.setattr(main, "llm", classify)
+    monkeypatch.setattr(main, "read_stand", unavailable_profile)
+
+    async def consume():
+        return [event async for event in main.handle(main.ChatIn(message="пси фи"), "Bearer fixture")]
+
+    assert "Включите раздачу" in asyncio.run(consume())[-1]["text"]
+
+
+def test_guarded_inputs_never_embed(monkeypatch, semantic_router):
+    async def forbidden(question):
+        pytest.fail(f"Guarded query reached the router: {question}")
+
+    monkeypatch.setattr(main, "route", forbidden)
+    for phrase, intent in [("верните деньги", "refund"), ("покажи баланс 9001234567", "foreign"),
+                           ("отключи услуги другого абонента", "foreign"), ("добрый день", "clarify")]:
+        assert observe(monkeypatch, phrase) == ((intent,), False)
+
+
+def test_package_slot_preserves_unit_filter():
+    profile = {"billing": {"resourcePack": [
+        {"unit_name": "минут", "volume": 37}, {"unit_name": "ГБ", "volume": 3},
+    ]}}
+    rows = main.profile_rows(profile, "packs", re.search("минут", "остаток минут"))
+    assert rows == [{"label": "Осталось, Мин", "value": "37"}]
+
+
+def test_fuzzy_service_returns_ambiguity():
+    from scenarios import find_services, services_answer
+
+    services = [{"name": "Новости спорта"}, {"name": "Новости дня"}]
+    assert len(find_services(services, "новости")) == 2
+    event = services_answer({"available_services": services}, "deactivate", "новости", "отключи новости")
+    assert event["text"] == "Уточните полное название услуги."
+
+
+def test_fuzzy_service_does_not_change_requested_package_quantity():
+    from scenarios import find_services
+
+    three = {"name": "Пакет интернета 3 ГБ"}
+    five = {"name": "Пакет интернета 5 ГБ"}
+    assert find_services([five, three], "3 гигабайта") == [three]
+    assert not find_services([five], "3 гигабайта")
+
+
+def test_embedding_transport_cache_and_threshold(monkeypatch):
+    import httpx
+    import router as routing
+
+    monkeypatch.setattr(routing, "EXAMPLES", {"balance": ("one",), "tariff": ("two",)})
+    requests = []
+
+    def endpoint(request):
+        assert request.url.path == "/v1/embeddings"
+        assert request.headers["Authorization"] == "Bearer fixture"
+        body = json.loads(request.content)
+        assert body["model"] == "fixture"
+        requests.append(body["input"])
+        vectors = {"one": [3, 0], "two": [0, 4], "known": [5, 0], "uncertain": [1, 1]}
+        return httpx.Response(200, json={"data": [
+            {"index": i, "embedding": vectors[text]}
+            for i, text in reversed(list(enumerate(body["input"])))
+        ]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(endpoint), **kw))
+    instance = SemanticRouter()
+    instance.mode, instance.model, instance.api_key = "semantic", "fixture", "fixture"
+    instance.base_url, instance.confidence = "https://fixture.test/v1", 0.80
+
+    async def verify():
+        await instance.initialize()
+        await instance.initialize()
+        assert await instance.route("known") == ("balance", 1.0)
+        intent, score = await instance.route("uncertain")
+        assert intent is None and score == pytest.approx(2 ** -0.5)
+
+    asyncio.run(verify())
+    assert requests == [["one", "two"], ["known"], ["uncertain"]]
+
+
+def report(path, title, rows, extra=()):
     matched = sum(expected == actual for _, expected, actual, _ in rows)
     llm = sum(used_llm for *_, used_llm in rows)
     lines = [
         f"# {title}", "",
         f"Совпали все ожидаемые intent в {matched}/{len(rows)} запросах ({matched / len(rows):.1%}).",
         f"LLM вызывалась в {llm}/{len(rows)} запросах ({llm / len(rows):.1%}).",
-        "", "Стенд заменён заглушкой, LLM всегда возвращает clarify.",
+        "", "Стенд заменён заглушкой, LLM всегда возвращает clarify.", *extra,
         "", "| Фраза | Ожидание | Получено | LLM | Итог |", "|---|---|---|---|---|",
     ]
     for phrase, expected, actual, used_llm in rows:
@@ -127,5 +271,46 @@ def report(path, title, rows):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def comparison(monkeypatch):
+    folder = Path(__file__).parent
+    baseline = {}
+    for line in (folder / "baseline_report.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("| ") and not line.startswith("| Фраза "):
+            phrase, _, _, _, outcome = (part.strip() for part in line.strip("|").split("|"))
+            baseline[phrase] = outcome == "OK"
+    rows = collect(monkeypatch)
+    regressions = [phrase for phrase, expected, actual, _ in rows if baseline[phrase] and expected != actual]
+    improved = sum(not baseline[phrase] and expected == actual for phrase, expected, actual, _ in rows)
+    per_intent = ["", "### Совпадения по одиночным intent", "", "| Intent | Baseline | Semantic |", "|---|---:|---:|"]
+    for intent in PHRASES:
+        cases = [row for row in rows if row[1] == intent]
+        old_count = sum(baseline[phrase] for phrase, *_ in cases)
+        new_count = sum(expected == actual for _, expected, actual, _ in cases)
+        per_intent.append(f"| {intent} | {old_count}/{len(cases)} | {new_count}/{len(cases)} |")
+    per_intent += ["", "### Все фразы"]
+    report(folder / "routing_comparison.md", "Сравнение маршрутизации", rows, (
+        "",
+        "Исходный результат — 111/132, вызовы LLM — 28/132.",
+        "Эмбеддинги — детерминированные one-hot векторы по размеченным фразам. "
+        "Неизвестный ввод получает ортогональный вектор. Это проверка проводки и порогов, "
+        "а качество реальной модели эмбеддингов этим прогоном не измеряется.",
+        f"Исправленные маршруты в тесте: {improved}.",
+        "Регрессии: " + (", ".join(regressions) if regressions else "нет") + ".",
+        *per_intent,
+    ))
+    return regressions
+
+
+def test_regex_mode_preserves_baseline(monkeypatch, semantic_router):
+    semantic_router.mode = "regex"
+    old_results = (Path(__file__).with_name("baseline_report.md").read_text(encoding="utf-8").splitlines())
+    old_rows = [line for line in old_results if line.startswith("| ") and not line.startswith("| Фраза ")]
+    for (phrase, expected, actual, used_llm), old in zip(collect(monkeypatch), old_rows, strict=True):
+        old_fields = tuple(part.strip() for part in old.strip("|").split("|"))
+        assert (phrase, expected, actual or "—", "да" if used_llm else "нет") == old_fields[:4]
+
+
 if __name__ == "__main__":
-    report(Path(__file__).with_name("baseline_report.md"), "Исходная маршрутизация", collect(pytest.MonkeyPatch()))
+    with pytest.MonkeyPatch.context() as patch:
+        install_fixture_router(patch)
+        assert not comparison(patch)

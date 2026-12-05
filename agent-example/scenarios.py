@@ -3,10 +3,15 @@
 import re
 from datetime import date, datetime, timedelta, timezone
 
+from rapidfuzz import fuzz
+
 from internet import money, number, service_button
 
 
 AMOUNT = re.compile(r"\b(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*|р\.?)(?!\w)")
+BILLING_TIMEZONE = timezone(timedelta(hours=5))
+SERVICE_MATCH_THRESHOLD = 84
+SERVICE_AMBIGUITY_MARGIN = 5
 EXPLICIT_DATE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?(?!\d)")
 MONTHS = {name: index for index, name in enumerate(
     "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(), 1
@@ -38,7 +43,7 @@ def date_from_billing(value):
 
 
 def date_filter(question):
-    today = datetime.now(timezone(timedelta(hours=5))).date()
+    today = datetime.now(BILLING_TIMEZONE).date()
     match = EXPLICIT_DATE.search(question)
     if match:
         day, month, year = match.groups()
@@ -154,25 +159,23 @@ def words(text):
     return " ".join(re.findall(r"[\w]+", text.casefold().replace("ё", "е")))
 
 
-SERVICE_ALIASES = {
-    "мобильный интернет": {"интернет", "мобильную передачу данных"},
-    "пакет интернета 3 гб": {"3 гб", "пакет 3 гб", "еще 3 гб", "3 гигабайта"},
-    "досрочная перезагрузка тарифа": {"перезагрузка тарифа", "перезагрузку тарифа"},
-    "мелодия вместо гудка": {"мелодию вместо гудка", "гудок", "мелодию"},
-    "контент подписка гороскоп дня": {"гороскоп дня", "гороскоп"},
-    "переадресация": {"переадресацию"},
-}
-
-
 def find_services(services, name):
-    """Услуги каталога, подходящие под название из запроса (по имени или по псевдониму)."""
+    """Вернуть точные совпадения или близкие варианты из каталога текущего номера."""
     target = words(name or "")
-    if not target:
+    if len(target) < 2:
         return []
-    return [
-        item for item in services
-        if target in {words(str(item.get("name", ""))), *SERVICE_ALIASES.get(words(str(item.get("name", ""))), ())}
+    named = [(item, words(str(item.get("name") or ""))) for item in services]
+    exact = [item for item, label in named if label == target]
+    if exact:
+        return exact
+    quantities = set(re.findall(r"\b\d+\b", target))
+    scored = [
+        (item, fuzz.WRatio(target, label)) for item, label in named
+        if label and quantities <= set(re.findall(r"\b\d+\b", label))
     ]
+    best = max((score for _, score in scored), default=0)
+    return [item for item, score in scored
+            if score >= SERVICE_MATCH_THRESHOLD and best - score <= SERVICE_AMBIGUITY_MARGIN]
 
 
 def services_answer(profile, action, name, question):
