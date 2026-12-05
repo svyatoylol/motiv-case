@@ -19,7 +19,8 @@ from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
-from internet import INTERNET_SYMPTOM, diagnosis, money, total
+from internet import INTERNET_SYMPTOM, diagnosis, money, number, total
+from scenarios import SERVICE_REQUEST, charges_answer, operator_offer, payments_answer, services_answer
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -40,7 +41,10 @@ class ChatIn(BaseModel):
 class Route(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    intent: Literal["balance", "help", "outside", "clarify", "operator", "foreign", "refund", "internet"]
+    intent: Literal[
+        "balance", "help", "outside", "clarify", "operator", "foreign", "refund", "internet",
+        "charges", "payments", "payment_missing", "voice", "services",
+    ]
 
 
 PHONE_NUMBER = re.compile(r"\d(?:[\s().+\-‐‑–—]*\d){9,}")
@@ -82,32 +86,55 @@ PROFILE_CARDS = {
     "charge": ("Проверяю дату списания…", "Следующее списание"),
     "packs": ("Проверяю остатки пакетов…", "Остатки пакетов"),
 }
-CLARIFY_TEXT = "Подскажите, вы хотите проверить баланс или задать вопрос об услугах Мотива?"
-APN_REQUEST = re.compile(
-    r"apn|(?:как настроить|настройки) (?:точку доступа|точки доступа)(?: apn)?"
-    r"|как настроить apn|какие настройки apn"
-)
+CLARIFY_TEXT = "С чем помочь?"
+CLARIFY_BUTTONS = [
+    {"kind": "reply", "label": "Не работает интернет", "text": "Не работает интернет"},
+    {"kind": "reply", "label": "Почему списали деньги?", "text": "Почему списали деньги?"},
+    {"kind": "reply", "label": "Проверить баланс", "text": "Проверить баланс"},
+]
 SUPPORT_TOPIC = re.compile(
     r"\b(?:мотив\w*|роуминг\w*|интернет\w*|связь|связи|тариф\w*|услуг\w*|"
     r"баланс\w*|абонплат\w*|модем\w*|гигабайт\w*|смс|sms|apn|esim|сим-карт\w*|"
     r"мобильн\w*\s+(?:данн\w*|сеть)|точк\w*\s+доступа)\b"
 )
-BILLING_PROBLEM = re.compile(
-    r"\b(?:списал\w*|списан\w*|детализац\w*|не\s+(?:зачислил\w*|поступил\w*))\b"
-)
-SERVICE_CHANGE = re.compile(
-    r"\b(?:подключи(?:те)?|отключи(?:те)?|смени(?:те)?|поменяй(?:те)?)\b"
-)
-CLEAR_BILLING_QUESTION = re.compile(
-    r"\b(?:почему|за что)\b[^.!?\n]{0,40}\bсписал\w*\b"
-)
+SCENARIO_ROUTES = {
+    "payment_missing": r"(?:плат[её]ж\w*|деньги|пополнен\w*|оплат\w*).{0,55}не (?:приш[её]л\w*|поступил\w*|зачисл\w*|отобразил\w*)"
+                       r"|не (?:приш[её]л\w*|поступил\w*|зачисл\w*).{0,40}(?:плат[её]ж\w*|деньги|пополнен\w*)",
+    "charges": r"(?:почему|за что|когда|сколько).{0,45}\bсписал\w*|\bсписал\w* (?:деньги|\d)"
+               r"|\b(?:детализаци\w*|последние списания|оспорить списание|расходы по номеру|что за списание)\b",
+    "payments": r"^(?:покажи(?:те)? )?(?:последние|мои|история) (?:платеж[иеё]\w*|пополнени\w*)",
+    "voice": r"\b(?:нет связи|не могу дозвониться|не проходят звонки|не могу звонить|пропала связь"
+             r"|звонки не работают|не работают звонки|не получается позвонить)\b",
+    "services": r"^(?:(?:покажи(?:те)? )?(?:мои|активные|подключ[её]нные) услуги|какие услуги (?:у меня|подключены))$",
+    "operator": r"\b(?:(?:раз|за)?блокир\w* (?:мой )?(?:номер|сим\w*)|(?:блокировк\w*|разблокировк\w*) (?:номера|сим\w*)"
+                r"|(?:сменить|смени\w*|поменя\w*|измен\w*|перейти на) (?:мой |другой |новый )?тариф"
+                r"|перенос\w* номера|перенести номер)\b",
+}
+APN_TOPIC = re.compile(r"\bapn\b|настрой\w* точк\w* доступа")
+HOTSPOT_TOPIC = re.compile(r"\bрежим\w* модема\b|\bразда\w*(?: мобильн\w*)? интернет\w*\b")
+ROAMING_TOPIC = re.compile(r"\bроуминг\w*\b")
+DESTINATION = re.compile(r"\b(?:в|во|из|по)\s+([а-яёa-z][а-яёa-z-]*(?:\s+[а-яёa-z][а-яёa-z-]*){0,2})$")
 
 
-def operator_offer(question: str, *, refund: bool = False) -> dict:
-    text = "Возврат может рассмотреть оператор." if refund else "С этим вопросом поможет оператор."
-    return {"type": "message", "text": text, "buttons": [
-        {"kind": "handoff", "label": "Передать оператору", "question": question,
-         "summary": question, "intent": "refund" if refund else "operator"}]}
+async def account_answer(intent, request, question, token, service=None):
+    profile = await read_stand("/profile", token)
+    if intent == "charges":
+        yield charges_answer(profile, request, question)
+    elif intent in ("payments", "payment_missing"):
+        for event in payments_answer(profile, request, question, missing=intent == "payment_missing"):
+            yield event
+    elif intent == "service_change":
+        action = "deactivate" if service["verb"].startswith(("от", "вы")) else "activate"
+        yield services_answer(profile, action, service["name"] or "", question)
+    elif intent == "services":
+        yield services_answer(profile, None, "", question)
+    else:
+        balance = total(item.get("sum") for item in (profile.get("billing") or {}).get("balance") or [])
+        text = "Проверьте, выключен ли авиарежим и зарегистрирован ли телефон в сети Мотив."
+        if balance is not None:
+            text = f"По профилю баланс {money(balance)}. " + text
+        yield operator_offer(question, text=text + " Если звонки по-прежнему не проходят, передам вопрос оператору.",
+                             checked=["Баланс текущего номера"])
 
 
 def sse(ev: dict) -> str:
@@ -122,27 +149,62 @@ async def read_stand(path: str, token: str, **kw) -> dict:
 
 
 async def kb_answer(query: str, token: str, question: str) -> dict:
-    result = await read_stand("/kb/search", token, params={"q": query, "limit": 1})
-    hits = result.get("results", [])
-    if not hits:
-        offer = operator_offer(question)
-        offer["text"] = "По этому вопросу статья не найдена. Могу передать вопрос оператору."
-        return offer
-    article = hits[0]
-    return {"type": "message", "text": article["title"] + "\n\n" + article["text"], "plain": True}
+    result = await read_stand("/kb/search", token, params={"q": query[:500], "limit": 5})
+    common = {"можно", "узнать", "почему", "подскажите", "пожалуйста", "помогите", "какой", "какие",
+              "мотив", "мотива", "мотиве"}
+    terms = [word[:5] for word in re.findall(r"\b[^\W\d_]{4,}\b", query.casefold()) if word not in common]
+    for article in result.get("results", []):
+        body = article.get("text") or ""
+        title = article.get("title") or ""
+        if not body.strip() or not any(re.search(rf"\b{re.escape(term)}", f"{title} {body}", re.I) for term in terms):
+            continue
+        return {"type": "message", "text": (title or "База знаний Мотива") + "\n\n" + body, "plain": True}
+    return operator_offer(question, text="В базе знаний нет подтверждённого ответа на этот вопрос. Могу передать его оператору.",
+                          checked=["Поиск в базе знаний"])
+
+
+async def roaming_answer(request: str, token: str, question: str) -> dict:
+    tariff_button = {"kind": "link", "label": "Тарифы по странам", "url": "https://rg.motivtelecom.ru/"}
+    how_to = "Для мобильного интернета за границей проверьте, действует ли роуминг на номере, и включите «Роуминг данных»."
+    match = DESTINATION.search(request)
+    if not match or match[1] in {"роуминге", "поездке", "дороге", "мире", "стране", "другой стране"}:
+        return {"type": "message", "text": "В какую страну едете? Условия роуминга зависят от страны. " + how_to,
+                "buttons": [tariff_button]}
+    place = match[1]
+    stems = [re.sub(r"(?:ией|ии|ия|ами|е|у|а|ы)$", "", word) if len(word) > 4 else word for word in place.split()]
+    evidence = await read_stand("/kb/search", token, params={"q": f"международный роуминг {place}", "limit": 5})
+    for article in evidence.get("results", []):
+        lines = [
+            line.strip() for line in (article.get("text") or "").splitlines()
+            if all(re.search(rf"\b{re.escape(stem)}\w*\b", line, re.I) for stem in stems)
+            and re.search(r"роуминг|тариф|сеть|интернет|звон", line, re.I)
+        ]
+        if lines:
+            return {"type": "message", "text": "\n".join(lines[:2]), "plain": True, "buttons": [tariff_button]}
+    return {"type": "message",
+            "text": "Для этой страны в базе знаний не нашлось подтверждённых условий. "
+                    "Посмотрите актуальные цены на сайте Мотива. " + how_to,
+            "buttons": [tariff_button, *operator_offer(question, checked=["Поиск условий роуминга по стране"])["buttons"]]}
 
 
 def profile_rows(profile: dict, route: str, match: re.Match) -> list[dict]:
     billing = profile.get("billing") or {}
     plan = (billing.get("tariff") or {}).get("tariffPlan") or {}
+    roaming = profile.get("roaming") or {}
     if route == "balance":
         balance = total(item.get("sum") for item in billing.get("balance") or [])
         return [{"label": "На счёте", "value": money(balance)}] if balance is not None else []
     if route == "tariff":
         name = plan.get("name")
-        return [{"label": "Название", "value": name}] if name else []
+        if not name:
+            return []
+        rows = [{"label": "Название", "value": name}]
+        fee = number(((roaming.get("tariff") or {}).get("constructor") or {}).get("abon"))
+        if fee is not None:
+            rows.append({"label": "Абонплата", "value": money(fee)})
+        return rows
     if route == "charge":
-        date = plan.get("nextChargeDate") or (profile.get("roaming") or {}).get("charge_date")
+        date = plan.get("nextChargeDate") or roaming.get("charge_date")
         return [{"label": "Дата", "value": date}] if date else []
 
     requested_unit = PACK_UNITS.get(match.group("unit"))
@@ -170,15 +232,15 @@ async def handle(msg: ChatIn, token: str):
     if REFUND_REQUEST.search(request):
         yield operator_offer(message, refund=True)
         return
-    if CLEAR_BILLING_QUESTION.search(request):
-        yield operator_offer(message)
+    if request in {"здравствуйте", "добрый день", "доброе утро", "добрый вечер", "привет", "специалист",
+                   "помогите", "помогите пожалуйста", "помогите, пожалуйста", "нужна помощь"}:
+        yield {"type": "message", "text": CLARIFY_TEXT, "buttons": CLARIFY_BUTTONS}
         return
-    if request in {"здравствуйте", "добрый день", "доброе утро", "добрый вечер", "привет", "специалист"}:
-        yield {"type": "message", "text": CLARIFY_TEXT}
-        return
-    if APN_REQUEST.fullmatch(request):
-        yield {"type": "status", "label": "Ищу настройки APN в базе знаний…"}
-        yield await kb_answer("настройки точки доступа APN", token, message)
+    request = re.sub(r"^(?:здравствуйте|добрый день|привет)[!,.: ]+", "", request)
+    request = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", request)
+    if re.fullmatch(r"(?:как |хочу )?пополнить (?:баланс|сч[её]т)", request):
+        yield {"type": "message", "text": "Откройте пополнение, укажите сумму и завершите оплату на платёжной странице.",
+               "buttons": [{"kind": "topup", "label": "Пополнить баланс"}]}
         return
     if INTERNET_SYMPTOM.search(request):
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
@@ -197,6 +259,53 @@ async def handle(msg: ChatIn, token: str):
         else:
             yield {"type": "message", "text": "В профиле сейчас нет данных по этому запросу."}
         return
+    for scenario, pattern in SCENARIO_ROUTES.items():
+        if not re.search(pattern, request):
+            continue
+        if scenario == "operator":
+            yield operator_offer(message, text="Смену тарифа, перенос и блокировку номера поможет оформить оператор.")
+        else:
+            yield {"type": "status", "label": "Проверяю данные по вашему номеру…"}
+            async for event in account_answer(scenario, request, message, token):
+                yield event
+        return
+    service = SERVICE_REQUEST.fullmatch(request)
+    if service and not HOTSPOT_TOPIC.search(request) and not APN_TOPIC.search(request):
+        yield {"type": "status", "label": "Проверяю доступные услуги…"}
+        async for event in account_answer("service_change", request, message, token, service):
+            yield event
+        return
+
+    query = message[:500]
+    previous_questions = [
+        item["content"][:500]
+        for item in msg.history[-4:]
+        if item.get("role") == "user" and isinstance(item.get("content"), str)
+        and not PHONE_NUMBER.search(item["content"]) and not SUBSCRIBER_REFERENCE.search(item["content"].casefold())
+    ]
+    if APN_TOPIC.search(request):
+        yield {"type": "message", "text": "Откройте настройки мобильной сети для SIM Мотива и проверьте точку доступа. "
+               "Для обычного мобильного интернета укажите APN **inet.ycc.ru**. Сохраните настройки "
+               "и выключите и снова включите мобильные данные."}
+        return
+    if HOTSPOT_TOPIC.search(request):
+        yield {"type": "message", "text": "Включите мобильные данные на SIM Мотива. На Android откройте "
+               "«Точка доступа» или «Модем и точка доступа», на iPhone — «Режим модема». "
+               "Включите раздачу по Wi‑Fi и подключите второе устройство к этой сети. "
+               "Если пункт недоступен или интернет на втором устройстве не работает, проверьте APN.",
+               "buttons": [{"kind": "reply", "label": "Настройки APN", "text": "APN"}]}
+        return
+    roaming_followup = (
+        request.startswith("а ") and len(request) < 80 and DESTINATION.search(request)
+        and any(ROAMING_TOPIC.search(q.casefold()) for q in previous_questions)
+    )
+    if ROAMING_TOPIC.search(request) or roaming_followup:
+        yield {"type": "status", "label": "Проверяю условия роуминга…"}
+        yield await roaming_answer(request, token, message)
+        return
+    if re.fullmatch(r"(?:посоветуй (?:мне )?фильм(?: про [а-яё -]+)?|какая (?:завтра |сегодня )?погода)", request):
+        yield {"type": "message", "text": "Я помогаю с услугами Мотива. Можно спросить о балансе, связи или настройках."}
+        return
 
     yield {"type": "status", "label": "Разбираю вопрос…"}
     prompt = (
@@ -210,14 +319,11 @@ async def handle(msg: ChatIn, token: str):
         "SIM, интернет и настройки, даже если Мотив не назван. Например, «как звонить из Турции» — help. "
         "outside только для явно посторонней темы, например, «посоветуй фильм». "
         "clarify для приветствия или неясной темы, "
+        "charges для списаний и детализации, payments для истории платежей, payment_missing для незачисленного платежа, "
+        "voice если не проходят звонки, services для списка активных услуг. "
         "refund для просьбы вернуть деньги или платёж, operator для других задач Мотива, "
         "foreign для запроса данных чужого номера. /no_think"
     )
-    previous_questions = [
-        item["content"][:500]
-        for item in msg.history[-4:]
-        if item.get("role") == "user" and isinstance(item.get("content"), str)
-    ]
     try:
         reply = await llm([
             {"role": "system", "content": prompt},
@@ -233,14 +339,8 @@ async def handle(msg: ChatIn, token: str):
     except ValidationError:
         intent = "clarify"
 
-    query = message[:500]
-    if previous_questions and normalized.startswith("а ") and len(query) < 80:
-        query = f"{previous_questions[-1][:400]} {query}"
-    if intent in ("outside", "clarify"):
-        if BILLING_PROBLEM.search(request) or (SUPPORT_TOPIC.search(request) and SERVICE_CHANGE.search(request)):
-            intent = "operator"
-        elif SUPPORT_TOPIC.search(query.casefold()):
-            intent = "help"
+    if intent in ("outside", "clarify") and SUPPORT_TOPIC.search(query.casefold()):
+        intent = "help"
 
     if intent == "balance":
         yield {"type": "message", "text": "Показать баланс вашего номера?", "buttons": [
@@ -249,6 +349,11 @@ async def handle(msg: ChatIn, token: str):
     if intent == "internet":
         yield {"type": "status", "label": "Проверяю ограничения, баланс и остаток интернета…"}
         yield diagnosis(await read_stand("/profile", token), message)
+        return
+    if intent in ("charges", "payments", "payment_missing", "voice", "services"):
+        yield {"type": "status", "label": "Проверяю данные по вашему номеру…"}
+        async for event in account_answer(intent, request, message, token):
+            yield event
         return
     if intent == "help":
         yield {"type": "status", "label": "Ищу в базе знаний Мотива…"}
@@ -262,7 +367,8 @@ async def handle(msg: ChatIn, token: str):
         yield operator_offer(message, refund=intent == "refund")
         return
     else:
-        text = CLARIFY_TEXT
+        yield {"type": "message", "text": CLARIFY_TEXT, "buttons": CLARIFY_BUTTONS}
+        return
     yield {"type": "message", "text": text}
 
 
