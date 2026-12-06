@@ -503,6 +503,9 @@ async def handle_question(message: str, history: list[dict], token: str, get_pro
         return
     request = GREETING_PREFIX.sub("", request)
     request = re.sub(r"^(?:подскажите|пожалуйста)[, ]+|[, ]+пожалуйста$", "", request)
+    if re.fullmatch(r"(?:спасибо[,!]? )?(?:мне )?вс[её] нравить?ся(?:[, ]+спасибо)?", request):
+        yield {"type": "message", "text": "Спасибо! Здорово, что вам всё нравится 😊"}
+        return
     if re.fullmatch(r"(?:как |хочу )?пополнить (?:баланс|сч[её]т)", request):
         yield {"type": "message", "text": "Откройте пополнение, укажите сумму и завершите оплату на платёжной странице.",
                "buttons": [{"kind": "topup", "label": "Пополнить баланс"}]}

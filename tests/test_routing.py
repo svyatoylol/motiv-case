@@ -212,6 +212,22 @@ def test_package_slot_preserves_unit_filter():
     assert rows == [{"label": "Осталось, Мин", "value": "37"}]
 
 
+@pytest.mark.parametrize("message", ["Мне всё нравится!", "мне всё нравиться", "Спасибо, мне все нравится"])
+def test_positive_feedback_is_acknowledged_without_external_calls(monkeypatch, semantic_router, message):
+    async def unexpected_call(*args, **kwargs):
+        pytest.fail("Positive feedback should be handled locally")
+
+    for name in ("route", "llm", "read_stand"):
+        monkeypatch.setattr(main, name, unexpected_call)
+
+    async def consume():
+        return [event async for event in main.handle(main.ChatIn(message=message), "Bearer fixture")]
+
+    assert asyncio.run(consume()) == [
+        {"type": "message", "text": "Спасибо! Здорово, что вам всё нравится 😊"}
+    ]
+
+
 def test_indirect_payment_question_stays_together():
     async def route_incomplete_clause(question):
         pytest.fail(f"An incomplete clause must not be routed separately: {question}")
