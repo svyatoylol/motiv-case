@@ -1,4 +1,10 @@
-# Приложение: http://localhost:3000   Пример агента: http://localhost:8000/docs
+x-model-settings: &model-settings
+  LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434/v1}
+  LLM_MODEL: ${LLM_MODEL:-qwen3:4b}
+  EMBED_BASE_URL: ${EMBED_BASE_URL:-}
+  EMBED_MODEL: ${EMBED_MODEL:-bge-m3}
+  ROUTER_MODE: ${ROUTER_MODE:-semantic}
+
 services:
   app:
     build:
@@ -12,14 +18,51 @@ services:
 
   agent:
     build: ./agent-example
+    depends_on:
+      model-init:
+        condition: service_completed_successfully
     environment:
+      <<: *model-settings
       STAND_URL: ${STAND_URL}
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://docker.internal}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-qwen3:4b}
-      EMBED_BASE_URL: ${EMBED_BASE_URL:-}
       EMBED_API_KEY: ${EMBED_API_KEY:-}
-      EMBED_MODEL: ${EMBED_MODEL:-}
-      ROUTER_MODE: ${ROUTER_MODE:-semantic}
       CONFIDENCE: ${CONFIDENCE:-0.80}
     ports: ["8000:8000"]
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  model-init:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      <<: *model-settings
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        prepare_model() {
+          case "$$1" in
+            http://ollama:11434|http://ollama:11434/*)
+              ollama show "$$2" > /dev/null 2>&1 || ollama pull "$$2"
+              ;;
+          esac
+        }
+        prepare_model "$$LLM_BASE_URL" "$$LLM_MODEL"
+        if [ "$$ROUTER_MODE" = semantic ]; then
+          if ! prepare_model "$${EMBED_BASE_URL:-$$LLM_BASE_URL}" "$$EMBED_MODEL"; then
+            printf '%s\n' 'Embedding model unavailable. The agent will fall back to regex routing.' >&2
+          fi
+        fi
+
+volumes:
+  models:
