@@ -363,6 +363,13 @@ async def semantic_boundary(left, right, semantic_route):
     if not without_question_intro(left + " ").strip() or not without_question_intro(right + " ").strip():
         return False
 
+    excluded = {None, "clarify", "outside", "foreign"}
+    left_intent = "refund" if REFUND_REQUEST.search(left) else (await semantic_route(left))[0]
+    if left_intent in excluded:
+        return False
+    right_intent = "refund" if REFUND_REQUEST.search(right) else (await semantic_route(right))[0]
+    return right_intent not in excluded and left_intent != right_intent
+
 
 async def question_parts(message, semantic_route=None):
     normalized = " ".join(normalize_question(message).split()).rstrip(".!? ")
@@ -454,11 +461,15 @@ async def handle(msg: ChatIn, token: str):
 
     history = list(msg.history)
     answered = False
+    clarification = None
     seen_events = set()
     for question in questions:
         try:
             async for event in handle_question(question, history, token, get_profile, semantic_route):
                 if event.get("text") == OUTSIDE_TEXT:
+                    continue
+                if event.get("text") == CLARIFY_TEXT:
+                    clarification = event
                     continue
                 sig = json.dumps(event, sort_keys=True, ensure_ascii=False)
                 if sig in seen_events:
@@ -476,9 +487,7 @@ async def handle(msg: ChatIn, token: str):
             answered = True
         history.append({"role": "user", "content": question})
     if not answered:
-        yield {"type": "message", "text": OUTSIDE_TEXT}
-
-
+        yield clarification or {"type": "message", "text": OUTSIDE_TEXT}
 
 
 async def handle_question(message: str, history: list[dict], token: str, get_profile, semantic_route=None):

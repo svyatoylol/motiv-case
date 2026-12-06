@@ -271,6 +271,25 @@ def test_two_confident_questions_use_one_embedding_per_side(monkeypatch, semanti
     assert calls == ["покажи мой баланс", "почему списали деньги"]
 
 
+def test_generic_clarification_is_only_shown_without_a_diagnosis(monkeypatch, semantic_router):
+    semantic_router.mode = "regex"
+
+    async def read_profile(*args, **kwargs):
+        return {"billing": {"balance": [{"sum": -87.50}]}}
+
+    monkeypatch.setattr(main, "read_stand", read_profile)
+
+    async def replies(message):
+        return [event async for event in main.handle(main.ChatIn(message=message), "Bearer fixture")
+                if event["type"] != "status"]
+
+    answer = asyncio.run(replies("Помогите пожалуйста. Не работает мобильный интернет"))
+    assert len(answer) == 1
+    assert "-87,50 ₽" in answer[0]["text"]
+    fallback = asyncio.run(replies("Помогите, пожалуйста"))
+    assert [event["text"] for event in fallback] == [main.CLARIFY_TEXT]
+
+
 def test_fuzzy_service_returns_ambiguity():
     from scenarios import find_services, services_answer
 
