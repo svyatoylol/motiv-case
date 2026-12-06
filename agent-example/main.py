@@ -358,17 +358,10 @@ async def semantic_boundary(left, right, semantic_route):
     right = normalize_question(right).strip().rstrip(",.:;!?—- ")
     if len(re.findall(r"\b\w+\b", left)) < 3 or len(re.findall(r"\b\w+\b", right)) < 3:
         return False
-    if re.search(r"\b(?:того|тем|тому|то)$", left) or re.match(r"(?:но|хотя|потому что|так как)\b", right):
+    if re.search(r"\b(?:того|тем|тому|то)$", left) or re.match(r"(?:но|хотя|а то|потому что|так как|если)\b", right):
         return False
-    if not without_question_intro(left + " ").strip():
+    if not without_question_intro(left + " ").strip() or not without_question_intro(right + " ").strip():
         return False
-
-    excluded = {None, "clarify", "outside", "foreign"}
-    left_intent = "refund" if REFUND_REQUEST.search(left) else (await semantic_route(left))[0]
-    if left_intent in excluded:
-        return False
-    right_intent = "refund" if REFUND_REQUEST.search(right) else (await semantic_route(right))[0]
-    return right_intent not in excluded and left_intent != right_intent
 
 
 async def question_parts(message, semantic_route=None):
@@ -461,11 +454,16 @@ async def handle(msg: ChatIn, token: str):
 
     history = list(msg.history)
     answered = False
+    seen_events = set()
     for question in questions:
         try:
             async for event in handle_question(question, history, token, get_profile, semantic_route):
                 if event.get("text") == OUTSIDE_TEXT:
                     continue
+                sig = json.dumps(event, sort_keys=True, ensure_ascii=False)
+                if sig in seen_events:
+                    continue
+                seen_events.add(sig)
                 answered = answered or event["type"] != "status"
                 yield event
         except httpx.HTTPStatusError as exc:
@@ -479,6 +477,8 @@ async def handle(msg: ChatIn, token: str):
         history.append({"role": "user", "content": question})
     if not answered:
         yield {"type": "message", "text": OUTSIDE_TEXT}
+
+
 
 
 async def handle_question(message: str, history: list[dict], token: str, get_profile, semantic_route=None):
